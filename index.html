@@ -60,6 +60,12 @@
     background:var(--panel);padding:8px 12px;
   }
   .header-btn:hover{background:var(--panel2)}
+  .web-search-toggle{
+    min-height:40px;display:flex;align-items:center;gap:6px;
+    border:1px solid var(--border);border-radius:12px;
+    background:var(--panel);padding:8px 10px;white-space:nowrap;cursor:pointer;
+  }
+  .web-search-toggle input{width:16px;height:16px;accent-color:var(--accent)}
   main{flex:1;overflow-y:auto;padding:22px 14px 28px}
   #messages{max-width:860px;margin:0 auto;display:flex;flex-direction:column;gap:18px}
   .empty{color:var(--muted);text-align:center;margin-top:18vh;line-height:1.8}
@@ -108,8 +114,9 @@
   @media (max-width:560px){
     .bubble{max-width:96%}
     header .title{display:none}
-    #modelSelect{max-width:48vw;margin-right:auto}
-    .header-btn{padding:8px 9px}
+    #modelSelect{max-width:38vw;margin-right:auto}
+    .web-search-toggle{padding:8px 7px}
+    .header-btn{padding:8px 7px}
   }
 </style>
 </head>
@@ -134,6 +141,10 @@
       <option value="claude-opus-5-5">Opus 5.5（高性能）</option>
       <option value="claude-haiku-5-5">Haiku 5.5（高速・低コスト）</option>
     </select>
+    <label class="web-search-toggle" title="Web検索を使う">
+      <input id="webSearchToggle" type="checkbox" checked>
+      <span>Web検索</span>
+    </label>
     <button class="header-btn" id="newBtn" type="button">新しい会話</button>
     <button class="header-btn" id="logoutBtn" type="button">ログアウト</button>
   </header>
@@ -163,7 +174,8 @@ const WORKER_URL = "https://suzuya-note-relay.suzuya-note.workers.dev";
 
 const STORAGE = {
   history: "claudeChat.history",
-  model: "claudeChat.model"
+  model: "claudeChat.model",
+  webSearch: "claudeChat.webSearch"
 };
 // 以前の版で保存された合言葉があれば、読み込み時に削除する
 localStorage.removeItem("claudeChat.passphrase");
@@ -177,6 +189,7 @@ const mainEl = $("main");
 const promptEl = $("prompt");
 const sendBtn = $("sendBtn");
 const modelSelect = $("modelSelect");
+const webSearchToggle = $("webSearchToggle");
 
 let history = loadHistory();
 let sending = false;
@@ -406,6 +419,7 @@ async function sendMessage() {
       },
       body: JSON.stringify({
         model: modelSelect.value,
+        webSearch: webSearchToggle.checked,
         messages: messagesForWorker()
       })
     });
@@ -423,15 +437,41 @@ async function sendMessage() {
       throw new Error(formatWorkerError(data, response.status));
     }
 
-    const answer = Array.isArray(data?.content)
-      ? data.content
-          .filter(block => block && block.type === "text" && typeof block.text === "string")
-          .map(block => block.text)
-          .join("\n")
-          .trim()
-      : "";
+    const contentBlocks = Array.isArray(data?.content) ? data.content : [];
+    let answer = contentBlocks
+      .filter(block => block && block.type === "text" && typeof block.text === "string")
+      .map(block => block.text)
+      .join("\n")
+      .trim();
 
     if (!answer) throw new Error("Claudeからテキストの回答を受け取れませんでした。");
+
+    const citations = new Map();
+    for (const block of contentBlocks) {
+      if (Array.isArray(block?.citations)) {
+        for (const citation of block.citations) {
+          if (citation?.url) {
+            citations.set(citation.url, citation.title || citation.url);
+          }
+        }
+      }
+      if (block?.type === "web_search_tool_result" && Array.isArray(block.content)) {
+        for (const result of block.content) {
+          if (result?.url && result?.title) {
+            citations.set(result.url, result.title);
+          }
+        }
+      }
+    }
+    if (citations.size > 0) {
+      const sources = [...citations.entries()]
+        .map(([url, title]) => `- [${String(title).replace(/[\[\]]/g, "")}](${url})`)
+        .join("\n");
+      answer += `\n\n**参照元**\n${sources}`;
+    }
+    if (data?.web_search_unavailable) {
+      answer += "\n\n※Web検索が利用できなかったため、通常回答に切り替えました。";
+    }
 
     history.push({ role:"assistant", content:answer });
     saveHistory();
@@ -510,6 +550,10 @@ modelSelect.value = localStorage.getItem(STORAGE.model) || "claude-sonnet-5-5";
 if (!modelSelect.value) modelSelect.value = "claude-sonnet-5-5";
 modelSelect.addEventListener("change", () => {
   localStorage.setItem(STORAGE.model, modelSelect.value);
+});
+webSearchToggle.checked = localStorage.getItem(STORAGE.webSearch) !== "off";
+webSearchToggle.addEventListener("change", () => {
+  localStorage.setItem(STORAGE.webSearch, webSearchToggle.checked ? "on" : "off");
 });
 
 showLogin();
