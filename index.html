@@ -1,0 +1,521 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Claude Chat</title>
+<style>
+  :root{
+    color-scheme:dark;
+    --bg:#1f1e1d; --panel:#2b2a28; --panel2:#35332f; --text:#f3f0e9;
+    --muted:#aaa49a; --accent:#d97757; --accent-dark:#bd5f3f;
+    --border:#45423d; --user:#7a4636; --danger:#e07a6b;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0;background:var(--bg);color:var(--text);
+    font-family:system-ui,-apple-system,"Segoe UI","Hiragino Sans","Noto Sans JP",sans-serif;
+  }
+  button,input,textarea,select{font:inherit;color:var(--text)}
+  button{cursor:pointer}
+  [hidden]{display:none !important}
+
+  /* 合言葉の入力画面 */
+  #loginView{
+    min-height:100%;display:flex;align-items:center;justify-content:center;padding:20px;
+  }
+  .login-card{
+    width:min(100%,420px);background:var(--panel);border:1px solid var(--border);
+    border-radius:22px;padding:28px;
+  }
+  .login-card h1{margin:0 0 8px;font-size:26px}
+  .login-card p{color:var(--muted);line-height:1.7;margin:0 0 20px}
+  .login-card label{display:block;font-weight:600;margin-bottom:8px}
+  .login-card input{
+    width:100%;background:#1b1a19;border:1px solid var(--border);border-radius:12px;
+    padding:12px;outline:0;
+  }
+  .login-card input:focus{border-color:var(--accent)}
+  .primary{
+    width:100%;margin-top:16px;border:0;border-radius:12px;padding:12px;
+    background:var(--accent);color:#fff;font-weight:700;
+  }
+  .primary:hover{background:var(--accent-dark)}
+  .error{color:var(--danger);min-height:1.5em;margin-top:12px;line-height:1.5}
+
+  /* チャット画面 */
+  #chatView{height:100%;display:flex;flex-direction:column}
+  header{
+    display:flex;align-items:center;gap:8px;padding:10px 14px;
+    border-bottom:1px solid var(--border);background:rgba(31,30,29,.96);
+  }
+  header .title{font-weight:700;margin-right:auto}
+  #modelSelect{
+    min-height:40px;max-width:42vw;background:var(--panel);
+    border:1px solid var(--border);border-radius:12px;padding:8px;
+  }
+  .header-btn{
+    min-height:40px;border:1px solid var(--border);border-radius:12px;
+    background:var(--panel);padding:8px 12px;
+  }
+  .header-btn:hover{background:var(--panel2)}
+  main{flex:1;overflow-y:auto;padding:22px 14px 28px}
+  #messages{max-width:860px;margin:0 auto;display:flex;flex-direction:column;gap:18px}
+  .empty{color:var(--muted);text-align:center;margin-top:18vh;line-height:1.8}
+  .empty strong{display:block;color:var(--text);font-size:24px;margin-bottom:8px}
+  .row{display:flex;flex-direction:column}
+  .row.user{align-items:flex-end}
+  .row.assistant{align-items:flex-start}
+  .bubble{
+    max-width:min(92%,760px);padding:13px 16px;border-radius:18px;
+    line-height:1.75;overflow-wrap:anywhere;
+  }
+  .user .bubble{background:var(--user);border-bottom-right-radius:6px;white-space:pre-wrap}
+  .assistant .bubble{background:var(--panel);border:1px solid var(--border);border-bottom-left-radius:6px}
+  .assistant .bubble>:first-child{margin-top:0}
+  .assistant .bubble>:last-child{margin-bottom:0}
+  .assistant pre{
+    background:#171716;border:1px solid var(--border);border-radius:12px;
+    padding:12px;overflow-x:auto;white-space:pre;
+  }
+  .assistant code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.92em}
+  .assistant :not(pre)>code{background:#171716;border-radius:5px;padding:1px 5px}
+  .assistant a{color:#f0a58c}
+  .meta{margin-top:5px}
+  .meta button{border:0;background:transparent;color:var(--muted);padding:2px 4px;font-size:12px}
+  .meta button:hover{color:var(--text)}
+  .bubble.error{color:var(--danger);white-space:pre-wrap}
+  footer{
+    border-top:1px solid var(--border);background:rgba(31,30,29,.98);
+    padding:12px 14px calc(12px + env(safe-area-inset-bottom));
+  }
+  .composer{
+    max-width:860px;margin:0 auto;display:flex;gap:10px;align-items:flex-end;
+    background:var(--panel);border:1px solid var(--border);border-radius:20px;padding:8px;
+  }
+  textarea{
+    flex:1;min-height:44px;max-height:180px;resize:none;border:0;outline:0;
+    background:transparent;padding:10px 8px;line-height:1.5;
+  }
+  #sendBtn{
+    width:44px;height:44px;flex:0 0 44px;border:0;border-radius:50%;
+    background:var(--accent);color:#fff;font-size:22px;font-weight:700;
+  }
+  #sendBtn:hover{background:var(--accent-dark)}
+  #sendBtn:disabled{opacity:.45;cursor:default}
+  .hint{max-width:860px;margin:7px auto 0;color:var(--muted);font-size:12px;text-align:center}
+  @media (max-width:560px){
+    .bubble{max-width:96%}
+    header .title{display:none}
+    #modelSelect{max-width:48vw;margin-right:auto}
+    .header-btn{padding:8px 9px}
+  }
+</style>
+</head>
+<body>
+
+<section id="loginView">
+  <form class="login-card" id="loginForm">
+    <h1>Claude Chat</h1>
+    <p>合言葉を入力してください。合言葉はこのブラウザに保存され、次回から入力は不要です。</p>
+    <label for="passphrase">合言葉</label>
+    <input id="passphrase" type="password" autocomplete="current-password" required>
+    <button class="primary" type="submit">開く</button>
+    <div class="error" id="loginError" role="alert"></div>
+  </form>
+</section>
+
+<section id="chatView" hidden>
+  <header>
+    <div class="title">Claude Chat</div>
+    <select id="modelSelect" aria-label="AIモデル">
+      <option value="claude-sonnet-5-5">Sonnet 5.5（標準）</option>
+      <option value="claude-opus-5-5">Opus 5.5（高性能）</option>
+      <option value="claude-haiku-5-5">Haiku 5.5（高速・低コスト）</option>
+    </select>
+    <button class="header-btn" id="newBtn" type="button">新しい会話</button>
+    <button class="header-btn" id="logoutBtn" type="button">ログアウト</button>
+  </header>
+
+  <main id="main">
+    <div id="messages"></div>
+  </main>
+
+  <footer>
+    <div class="composer">
+      <textarea id="prompt" rows="1" placeholder="Claudeにメッセージを送る"></textarea>
+      <button id="sendBtn" type="button" title="送信" aria-label="送信">↑</button>
+    </div>
+    <div class="hint">Enterで送信、Shift+Enterで改行</div>
+  </footer>
+</section>
+
+<script>
+"use strict";
+
+/*
+  ここを、デプロイした Cloudflare Worker の URL に書き換えてください。
+  例: "https://claude-chat.example.workers.dev"
+  APIキーや合言葉は、このファイルに書かないでください。
+*/
+const WORKER_URL = "https://suzuya-note-relay.suzuya-note.workers.dev";
+
+const STORAGE = {
+  passphrase: "claudeChat.passphrase",
+  history: "claudeChat.history",
+  model: "claudeChat.model"
+};
+
+const $ = (id) => document.getElementById(id);
+const loginView = $("loginView");
+const chatView = $("chatView");
+const messagesEl = $("messages");
+const mainEl = $("main");
+const promptEl = $("prompt");
+const sendBtn = $("sendBtn");
+const modelSelect = $("modelSelect");
+
+let history = loadHistory();
+let sending = false;
+
+function loadHistory() {
+  try {
+    const value = JSON.parse(localStorage.getItem(STORAGE.history) || "[]");
+    return Array.isArray(value)
+      ? value.filter(m => m &&
+          (m.role === "user" || m.role === "assistant") &&
+          typeof m.content === "string" && m.content)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveHistory() {
+  // ブラウザ内に残す履歴は直近200件まで
+  history = history.slice(-200);
+  localStorage.setItem(STORAGE.history, JSON.stringify(history));
+}
+
+function escapeHtml(text) {
+  return text.replace(/[&<>"']/g, c => ({
+    "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"
+  }[c]));
+}
+
+function renderInline(text) {
+  let html = escapeHtml(text);
+  html = html.replace(/`([^`]+)`/g, "<code>$1</code>");
+  html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  return html;
+}
+
+function renderMarkdown(text) {
+  const parts = text.split(/```(\w*)\n?([\s\S]*?)(?:```|$)/g);
+  let html = "";
+
+  for (let i = 0; i < parts.length; i += 3) {
+    const blocks = (parts[i] || "").split(/\n{2,}/);
+    for (const block of blocks) {
+      const trimmed = block.trim();
+      if (!trimmed) continue;
+
+      const heading = trimmed.match(/^(#{1,3})\s+(.+)$/);
+      if (heading && !trimmed.includes("\n")) {
+        const level = heading[1].length + 2;
+        html += `<h${level}>${renderInline(heading[2])}</h${level}>`;
+        continue;
+      }
+
+      const lines = trimmed.split("\n");
+      if (lines.every(line => /^\s*[-*]\s+/.test(line))) {
+        html += "<ul>" + lines.map(line =>
+          `<li>${renderInline(line.replace(/^\s*[-*]\s+/, ""))}</li>`
+        ).join("") + "</ul>";
+        continue;
+      }
+      if (lines.every(line => /^\s*\d+[.)]\s+/.test(line))) {
+        html += "<ol>" + lines.map(line =>
+          `<li>${renderInline(line.replace(/^\s*\d+[.)]\s+/, ""))}</li>`
+        ).join("") + "</ol>";
+        continue;
+      }
+
+      html += `<p>${lines.map(renderInline).join("<br>")}</p>`;
+    }
+
+    if (i + 2 < parts.length && parts[i + 2] !== undefined) {
+      html += `<pre><code>${escapeHtml(parts[i + 2].replace(/\n$/, ""))}</code></pre>`;
+    }
+  }
+  return html || "<p></p>";
+}
+
+function scrollToBottom() {
+  mainEl.scrollTop = mainEl.scrollHeight;
+}
+
+function addMessage(role, content, options = {}) {
+  document.querySelector(".empty")?.remove();
+
+  const row = document.createElement("div");
+  row.className = `row ${role}`;
+
+  const bubble = document.createElement("div");
+  bubble.className = "bubble" + (options.error ? " error" : "");
+  if (role === "assistant" && !options.error) {
+    bubble.innerHTML = renderMarkdown(content);
+  } else {
+    bubble.textContent = content;
+  }
+  row.appendChild(bubble);
+
+  if (role === "assistant" && content && !options.temporary) {
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.textContent = "コピー";
+    copy.addEventListener("click", async () => {
+      await navigator.clipboard.writeText(content);
+      copy.textContent = "コピーしました";
+      setTimeout(() => copy.textContent = "コピー", 1400);
+    });
+    meta.appendChild(copy);
+    row.appendChild(meta);
+  }
+
+  messagesEl.appendChild(row);
+  if (options.scroll !== false) scrollToBottom();
+  return row;
+}
+
+function renderHistory() {
+  messagesEl.innerHTML = "";
+  if (!history.length) {
+    messagesEl.innerHTML =
+      '<div class="empty"><strong>Claude Chat</strong>メッセージを送ってください。</div>';
+    return;
+  }
+  for (const message of history) {
+    addMessage(message.role, message.content, { scroll:false });
+  }
+  scrollToBottom();
+}
+
+function showChat() {
+  loginView.hidden = true;
+  chatView.hidden = false;
+  renderHistory();
+  promptEl.focus();
+}
+
+function showLogin(message = "") {
+  chatView.hidden = true;
+  loginView.hidden = false;
+  $("loginError").textContent = message;
+  $("passphrase").value = "";
+  $("passphrase").focus();
+}
+
+function messagesForWorker() {
+  // Worker側の上限60件に合わせる。先頭はuserメッセージにする。
+  let selected = history.slice(-60);
+  while (selected.length && selected[0].role !== "user") {
+    selected = selected.slice(1);
+  }
+  return selected.map(m => ({ role:m.role, content:m.content }));
+}
+
+function formatWorkerError(data, status) {
+  if (data?.error === "Locked") {
+    const seconds = Number(data.retryAfterSeconds) || 0;
+    const hours = Math.floor(seconds / 3600);
+    const minutes = Math.ceil((seconds % 3600) / 60);
+    const wait = hours > 0 ? `${hours}時間${minutes}分` : `${minutes}分`;
+    return `合言葉の入力を停止しています。あと約${wait}待ってください。`;
+  }
+  if (data?.error === "Unauthorized" &&
+      Number.isInteger(data.attemptsRemaining)) {
+    return `合言葉が違います。あと${data.attemptsRemaining}回間違えると停止します。`;
+  }
+  return data?.error?.message ||
+    (typeof data?.error === "string" ? data.error : "") ||
+    `HTTP ${status}`;
+}
+
+async function verifyPassphrase(passphrase) {
+  const response = await fetch(WORKER_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Passphrase": passphrase
+    },
+    body: JSON.stringify({ action: "verify" })
+  });
+  let data = null;
+  try { data = await response.json(); } catch {}
+  if (!response.ok) {
+    throw new Error(formatWorkerError(data, response.status));
+  }
+  return data;
+}
+
+async function sendMessage() {
+  if (sending) return;
+
+  const text = promptEl.value.trim();
+  if (!text) return;
+
+  if (WORKER_URL.includes("YOUR-WORKER")) {
+    addMessage("assistant",
+      "index.html の WORKER_URL がまだ書き換えられていません。",
+      { error:true, temporary:true });
+    return;
+  }
+
+  const passphrase = localStorage.getItem(STORAGE.passphrase) || "";
+  if (!passphrase) {
+    showLogin("合言葉を入力してください。");
+    return;
+  }
+
+  history.push({ role:"user", content:text });
+  saveHistory();
+  addMessage("user", text);
+
+  promptEl.value = "";
+  resizePrompt();
+
+  const waitingRow = addMessage("assistant", "考え中…", { temporary:true });
+  sending = true;
+  sendBtn.disabled = true;
+
+  try {
+    const response = await fetch(WORKER_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Passphrase": passphrase
+      },
+      body: JSON.stringify({
+        model: modelSelect.value,
+        messages: messagesForWorker()
+      })
+    });
+
+    let data = null;
+    try { data = await response.json(); } catch {}
+
+    if (response.status === 401) {
+      localStorage.removeItem(STORAGE.passphrase);
+      waitingRow.remove();
+      showLogin(formatWorkerError(data, response.status));
+      return;
+    }
+
+    if (!response.ok) {
+      throw new Error(formatWorkerError(data, response.status));
+    }
+
+    const answer = Array.isArray(data?.content)
+      ? data.content
+          .filter(block => block && block.type === "text" && typeof block.text === "string")
+          .map(block => block.text)
+          .join("\n")
+          .trim()
+      : "";
+
+    if (!answer) throw new Error("Claudeからテキストの回答を受け取れませんでした。");
+
+    history.push({ role:"assistant", content:answer });
+    saveHistory();
+    renderHistory();
+  } catch (error) {
+    waitingRow.remove();
+    addMessage("assistant", `エラー：${error?.message || error}`,
+      { error:true, temporary:true });
+  } finally {
+    sending = false;
+    sendBtn.disabled = false;
+    if (!chatView.hidden) promptEl.focus();
+  }
+}
+
+function resizePrompt() {
+  promptEl.style.height = "auto";
+  promptEl.style.height = Math.min(promptEl.scrollHeight, 180) + "px";
+}
+
+$("loginForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const passphrase = $("passphrase").value;
+  if (!passphrase) return;
+
+  if (WORKER_URL.includes("YOUR-WORKER")) {
+    $("loginError").textContent =
+      "index.html の WORKER_URL がまだ書き換えられていません。";
+    return;
+  }
+
+  const submitButton = event.currentTarget.querySelector("button[type=submit]");
+  submitButton.disabled = true;
+  $("loginError").textContent = "確認中…";
+  try {
+    await verifyPassphrase(passphrase);
+    localStorage.setItem(STORAGE.passphrase, passphrase);
+    $("loginError").textContent = "";
+    showChat();
+  } catch (error) {
+    $("loginError").textContent = error?.message || String(error);
+    $("passphrase").select();
+  } finally {
+    submitButton.disabled = false;
+  }
+});
+
+$("newBtn").addEventListener("click", () => {
+  if (sending) return;
+  if (history.length && !confirm("現在の会話履歴を消して、新しい会話を始めますか？")) return;
+  history = [];
+  saveHistory();
+  renderHistory();
+  promptEl.focus();
+});
+
+$("logoutBtn").addEventListener("click", () => {
+  if (sending) return;
+  if (!confirm("ログアウトしますか？このブラウザに保存された合言葉と会話履歴を消します。")) return;
+  localStorage.removeItem(STORAGE.passphrase);
+  localStorage.removeItem(STORAGE.history);
+  history = [];
+  showLogin();
+});
+
+sendBtn.addEventListener("click", sendMessage);
+promptEl.addEventListener("input", resizePrompt);
+promptEl.addEventListener("keydown", event => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    sendMessage();
+  }
+});
+
+modelSelect.value = localStorage.getItem(STORAGE.model) || "claude-sonnet-5-5";
+if (!modelSelect.value) modelSelect.value = "claude-sonnet-5-5";
+modelSelect.addEventListener("change", () => {
+  localStorage.setItem(STORAGE.model, modelSelect.value);
+});
+
+if (localStorage.getItem(STORAGE.passphrase)) {
+  showChat();
+} else {
+  showLogin();
+}
+resizePrompt();
+</script>
+</body>
+</html>
