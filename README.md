@@ -1,0 +1,1 @@
+# suzuya-note.github.io
