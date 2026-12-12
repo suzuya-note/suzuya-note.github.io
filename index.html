@@ -118,9 +118,9 @@
 <section id="loginView">
   <form class="login-card" id="loginForm">
     <h1>Claude Chat</h1>
-    <p>合言葉を入力してください。合言葉はこのブラウザに保存され、次回から入力は不要です。</p>
+    <p>合言葉を入力してください。合言葉は保存されません。開くたびに入力が必要です。</p>
     <label for="passphrase">合言葉</label>
-    <input id="passphrase" type="password" autocomplete="current-password" required>
+    <input id="passphrase" type="password" autocomplete="off" required>
     <button class="primary" type="submit">開く</button>
     <div class="error" id="loginError" role="alert"></div>
   </form>
@@ -162,10 +162,12 @@
 const WORKER_URL = "https://suzuya-note-relay.suzuya-note.workers.dev";
 
 const STORAGE = {
-  passphrase: "claudeChat.passphrase",
   history: "claudeChat.history",
   model: "claudeChat.model"
 };
+// 以前の版で保存された合言葉があれば、読み込み時に削除する
+localStorage.removeItem("claudeChat.passphrase");
+let currentPassphrase = "";
 
 const $ = (id) => document.getElementById(id);
 const loginView = $("loginView");
@@ -314,6 +316,7 @@ function showChat() {
 }
 
 function showLogin(message = "") {
+  currentPassphrase = "";
   chatView.hidden = true;
   loginView.hidden = false;
   $("loginError").textContent = message;
@@ -377,7 +380,7 @@ async function sendMessage() {
     return;
   }
 
-  const passphrase = localStorage.getItem(STORAGE.passphrase) || "";
+  const passphrase = currentPassphrase;
   if (!passphrase) {
     showLogin("合言葉を入力してください。");
     return;
@@ -410,8 +413,7 @@ async function sendMessage() {
     let data = null;
     try { data = await response.json(); } catch {}
 
-    if (response.status === 401) {
-      localStorage.removeItem(STORAGE.passphrase);
+    if (response.status === 401 && data?.error === "Unauthorized") {
       waitingRow.remove();
       showLogin(formatWorkerError(data, response.status));
       return;
@@ -466,7 +468,8 @@ $("loginForm").addEventListener("submit", async event => {
   $("loginError").textContent = "確認中…";
   try {
     await verifyPassphrase(passphrase);
-    localStorage.setItem(STORAGE.passphrase, passphrase);
+    currentPassphrase = passphrase;
+    $("passphrase").value = "";
     $("loginError").textContent = "";
     showChat();
   } catch (error) {
@@ -488,8 +491,7 @@ $("newBtn").addEventListener("click", () => {
 
 $("logoutBtn").addEventListener("click", () => {
   if (sending) return;
-  if (!confirm("ログアウトしますか？このブラウザに保存された合言葉と会話履歴を消します。")) return;
-  localStorage.removeItem(STORAGE.passphrase);
+  if (!confirm("ログアウトしますか？会話履歴を消します。")) return;
   localStorage.removeItem(STORAGE.history);
   history = [];
   showLogin();
@@ -510,11 +512,7 @@ modelSelect.addEventListener("change", () => {
   localStorage.setItem(STORAGE.model, modelSelect.value);
 });
 
-if (localStorage.getItem(STORAGE.passphrase)) {
-  showChat();
-} else {
-  showLogin();
-}
+showLogin();
 resizePrompt();
 </script>
 </body>
