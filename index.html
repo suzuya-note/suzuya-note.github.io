@@ -444,7 +444,12 @@ async function sendMessage() {
       .join("\n")
       .trim();
 
-    if (!answer) throw new Error("Claudeからテキストの回答を受け取れませんでした。");
+    if (!answer) {
+      const stopReason = data?.stop_reason || "不明";
+      const thinkingTokens = data?.usage?.output_tokens_details?.thinking_tokens;
+      const detail = thinkingTokens != null ? `（思考トークン: ${thinkingTokens}）` : "";
+      throw new Error(`Claudeからテキストの回答を受け取れませんでした。stop_reason: ${stopReason}${detail}`);
+    }
 
     const citations = new Map();
     for (const block of contentBlocks) {
