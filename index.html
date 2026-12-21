@@ -103,6 +103,66 @@
   .conversation-actions button:hover{color:var(--text)}
   .drawer-note{color:var(--muted);font-size:12px;line-height:1.6;padding:12px 14px;border-top:1px solid var(--border)}
   #syncStatus{color:var(--muted);font-size:12px;padding:0 14px 12px;line-height:1.5}
+  #memoView{
+    position:fixed;inset:0;z-index:30;background:var(--bg);
+    display:grid;grid-template-columns:320px 1fr;
+  }
+  #memoListPane{
+    border-right:1px solid var(--border);background:var(--panel);
+    display:flex;flex-direction:column;min-height:0;
+  }
+  .memo-list-head{
+    display:flex;align-items:center;gap:8px;padding:14px;
+    border-bottom:1px solid var(--border);
+  }
+  .memo-list-head strong{margin-right:auto;font-size:20px}
+  .memo-primary{
+    min-height:40px;border:0;border-radius:12px;background:var(--accent);
+    color:#fff;font-weight:700;padding:8px 12px;
+  }
+  #memoSearch{
+    margin:12px 14px 4px;background:#1b1a19;border:1px solid var(--border);
+    border-radius:12px;padding:11px;outline:0;
+  }
+  #memoSearch:focus{border-color:var(--accent)}
+  #memoList{flex:1;overflow-y:auto;padding:10px}
+  .memo-item{
+    width:100%;text-align:left;border:1px solid transparent;border-radius:14px;
+    background:transparent;padding:11px;margin-bottom:6px;
+  }
+  .memo-item.active{background:var(--panel2);border-color:var(--border)}
+  .memo-item-title{display:block;font-weight:700;line-height:1.45;overflow-wrap:anywhere}
+  .memo-item-preview{
+    display:block;color:var(--muted);font-size:12px;line-height:1.5;margin-top:5px;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  }
+  .memo-item-date{display:block;color:var(--muted);font-size:11px;margin-top:7px}
+  .memo-empty{color:var(--muted);line-height:1.7;padding:14px}
+  #memoEditorPane{display:flex;flex-direction:column;min-height:0;padding:18px}
+  .memo-editor-head{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+  #memoBackBtn{display:none}
+  #memoTitle{
+    width:100%;background:transparent;border:0;border-bottom:1px solid var(--border);
+    font-size:24px;font-weight:700;padding:8px 2px 14px;outline:0;
+  }
+  #memoStatus{color:var(--muted);font-size:12px;margin:10px 0}
+  #memoBody{
+    flex:1;width:100%;min-height:240px;background:transparent;border:0;outline:0;
+    resize:none;line-height:1.9;padding:8px 2px;
+  }
+  .memo-actions{display:flex;gap:8px;padding-top:14px;border-top:1px solid var(--border)}
+  .memo-actions button{
+    min-height:40px;border:1px solid var(--border);border-radius:12px;
+    background:var(--panel);padding:8px 12px;
+  }
+  #memoDeleteBtn{color:var(--danger)}
+  @media (max-width:700px){
+    #memoView{grid-template-columns:1fr}
+    #memoEditorPane{display:none}
+    #memoView.editing #memoListPane{display:none}
+    #memoView.editing #memoEditorPane{display:flex}
+    #memoBackBtn{display:block}
+  }
   main{flex:1;overflow-y:auto;padding:22px 14px 28px}
   #messages{max-width:860px;margin:0 auto;display:flex;flex-direction:column;gap:18px}
   .empty{color:var(--muted);text-align:center;margin-top:18vh;line-height:1.8}
@@ -175,6 +235,7 @@
 <section id="chatView" hidden>
   <header>
     <button class="header-btn" id="historyBtn" type="button">履歴</button>
+    <button class="header-btn" id="memoBtn" type="button">メモ</button>
     <div class="title">Claude Chat</div>
     <select id="modelSelect" aria-label="AIモデル">
       <option value="claude-sonnet-5-5">Sonnet 5.5（標準）</option>
@@ -205,6 +266,31 @@
     <div class="drawer-note">会話はこのブラウザとCloudflare KVに保存され、同じ合言葉で開いた端末同士で同期されます。KVには暗号化されたデータだけが入ります。</div>
   </aside>
 
+  <section id="memoView" hidden aria-label="メモ">
+    <aside id="memoListPane">
+      <div class="memo-list-head">
+        <button class="header-btn" id="closeMemoBtn" type="button">戻る</button>
+        <strong>メモ</strong>
+        <button class="memo-primary" id="newMemoBtn" type="button">＋ 新規</button>
+      </div>
+      <input id="memoSearch" type="search" placeholder="メモを検索" autocomplete="off">
+      <div id="memoList"></div>
+    </aside>
+    <main id="memoEditorPane">
+      <div class="memo-editor-head">
+        <button class="header-btn" id="memoBackBtn" type="button">一覧へ</button>
+      </div>
+      <input id="memoTitle" type="text" placeholder="無題のメモ" autocomplete="off">
+      <div id="memoStatus">自動保存されます。</div>
+      <textarea id="memoBody" placeholder="なんでも自由に書けます"></textarea>
+      <div class="memo-actions">
+        <button id="memoDownloadBtn" type="button">MD保存</button>
+        <button id="memoCopyBtn" type="button">コピー</button>
+        <button id="memoDeleteBtn" type="button">削除</button>
+      </div>
+    </main>
+  </section>
+
   <main id="main">
     <div id="messages"></div>
   </main>
@@ -233,6 +319,9 @@ const STORAGE = {
   conversations: "claudeChat.conversations",
   activeConversation: "claudeChat.activeConversation",
   deletedConversations: "claudeChat.deletedConversations",
+  memos: "claudeChat.memos",
+  activeMemo: "claudeChat.activeMemo",
+  deletedMemos: "claudeChat.deletedMemos",
   model: "claudeChat.model",
   webSearch: "claudeChat.webSearch"
 };
@@ -259,6 +348,9 @@ let history = activeConversation().messages;
 let sending = false;
 let storageWarningShown = false;
 let deletedConversations = loadDeletedConversations();
+let memos = loadMemos();
+let activeMemoId = loadActiveMemoId();
+let deletedMemos = loadDeletedMemos();
 let syncTimer = null;
 let syncing = false;
 let syncQueued = false;
@@ -603,6 +695,192 @@ function downloadAllConversations() {
   );
 }
 
+function normalizeMemo(memo) {
+  if (!memo || typeof memo.id !== "string") return null;
+  return {
+    id:memo.id,
+    title:typeof memo.title === "string" ? memo.title.slice(0, 200) : "",
+    body:typeof memo.body === "string" ? memo.body.slice(0, 100000) : "",
+    createdAt:typeof memo.createdAt === "string" ? memo.createdAt : new Date().toISOString(),
+    updatedAt:typeof memo.updatedAt === "string" ? memo.updatedAt : new Date().toISOString()
+  };
+}
+
+function loadMemos() {
+  try {
+    const value = JSON.parse(localStorage.getItem(STORAGE.memos) || "[]");
+    return Array.isArray(value) ? value.map(normalizeMemo).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadActiveMemoId() {
+  const saved = localStorage.getItem(STORAGE.activeMemo);
+  return memos.some(m => m.id === saved) ? saved : (memos[0]?.id || "");
+}
+
+function loadDeletedMemos() {
+  try {
+    const value = JSON.parse(localStorage.getItem(STORAGE.deletedMemos) || "[]");
+    return Array.isArray(value)
+      ? value.filter(d => d && typeof d.id === "string" && typeof d.deletedAt === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function activeMemo() {
+  return memos.find(m => m.id === activeMemoId) || null;
+}
+
+function saveMemos() {
+  try {
+    localStorage.setItem(STORAGE.memos, JSON.stringify(memos));
+    localStorage.setItem(STORAGE.activeMemo, activeMemoId);
+    localStorage.setItem(STORAGE.deletedMemos, JSON.stringify(deletedMemos.slice(-500)));
+  } catch {
+    $("memoStatus").textContent = "保存容量が不足しているため、メモを保存できませんでした。";
+    return false;
+  }
+  if (currentPassphrase && !applyingSync) scheduleSync();
+  return true;
+}
+
+function memoDisplayTitle(memo) {
+  return memo.title.trim() || "無題のメモ";
+}
+
+function renderMemoList() {
+  const list = $("memoList");
+  const query = $("memoSearch").value.trim().toLowerCase();
+  list.innerHTML = "";
+  const sorted = [...memos]
+    .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))
+    .filter(memo => !query ||
+      memo.title.toLowerCase().includes(query) ||
+      memo.body.toLowerCase().includes(query));
+
+  if (!sorted.length) {
+    const empty = document.createElement("div");
+    empty.className = "memo-empty";
+    empty.textContent = query ? "見つかりませんでした。" : "まだメモがありません。「＋ 新規」から作れます。";
+    list.appendChild(empty);
+    return;
+  }
+
+  for (const memo of sorted) {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "memo-item" + (memo.id === activeMemoId ? " active" : "");
+    const title = document.createElement("span");
+    title.className = "memo-item-title";
+    title.textContent = memoDisplayTitle(memo);
+    const preview = document.createElement("span");
+    preview.className = "memo-item-preview";
+    preview.textContent = memo.body.replace(/\s+/g, " ").trim() || "本文なし";
+    const date = document.createElement("span");
+    date.className = "memo-item-date";
+    date.textContent = formatDateTime(memo.updatedAt);
+    item.append(title, preview, date);
+    item.addEventListener("click", () => selectMemo(memo.id, true));
+    list.appendChild(item);
+  }
+}
+
+function renderMemoEditor() {
+  const memo = activeMemo();
+  $("memoTitle").value = memo?.title || "";
+  $("memoBody").value = memo?.body || "";
+  $("memoTitle").disabled = !memo;
+  $("memoBody").disabled = !memo;
+  $("memoDownloadBtn").disabled = !memo;
+  $("memoCopyBtn").disabled = !memo;
+  $("memoDeleteBtn").disabled = !memo;
+  $("memoStatus").textContent = memo
+    ? `自動保存されます。最終更新 ${formatDateTime(memo.updatedAt)}`
+    : "メモを作成してください。";
+  renderMemoList();
+}
+
+function openMemoView() {
+  closeDrawer();
+  $("memoView").hidden = false;
+  $("memoView").classList.remove("editing");
+  renderMemoEditor();
+}
+
+function closeMemoView() {
+  $("memoView").hidden = true;
+  $("memoView").classList.remove("editing");
+}
+
+function selectMemo(id, editOnMobile = false) {
+  activeMemoId = id;
+  saveMemos();
+  renderMemoEditor();
+  if (editOnMobile) $("memoView").classList.add("editing");
+}
+
+function createMemo() {
+  if (memos.length >= 200) {
+    alert("保存できるメモは200件までです。不要なメモを削除してください。");
+    return;
+  }
+  const now = new Date().toISOString();
+  const memo = { id:makeId(), title:"", body:"", createdAt:now, updatedAt:now };
+  memos.push(memo);
+  activeMemoId = memo.id;
+  saveMemos();
+  renderMemoEditor();
+  $("memoView").classList.add("editing");
+  $("memoTitle").focus();
+}
+
+function updateActiveMemo() {
+  const memo = activeMemo();
+  if (!memo) return;
+  memo.title = $("memoTitle").value.slice(0, 200);
+  memo.body = $("memoBody").value.slice(0, 100000);
+  memo.updatedAt = new Date().toISOString();
+  if (saveMemos()) {
+    $("memoStatus").textContent = `自動保存済み ${formatDateTime(memo.updatedAt)}`;
+  }
+  renderMemoList();
+}
+
+function deleteActiveMemo() {
+  const memo = activeMemo();
+  if (!memo) return;
+  if (!confirm(`「${memoDisplayTitle(memo)}」を削除しますか？同期先の端末からも消えます。`)) return;
+  deletedMemos = deletedMemos.filter(d => d.id !== memo.id);
+  deletedMemos.push({ id:memo.id, deletedAt:new Date().toISOString() });
+  memos = memos.filter(m => m.id !== memo.id);
+  activeMemoId = [...memos]
+    .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))[0]?.id || "";
+  saveMemos();
+  $("memoView").classList.remove("editing");
+  renderMemoEditor();
+}
+
+function downloadActiveMemo() {
+  const memo = activeMemo();
+  if (!memo) return;
+  const date = new Date().toISOString().slice(0, 10);
+  const text = `# ${memoDisplayTitle(memo)}\n\n${memo.body.trimEnd()}\n`;
+  downloadTextFile(`${safeFilename(memoDisplayTitle(memo))}-${date}.md`, text);
+}
+
+async function copyActiveMemo() {
+  const memo = activeMemo();
+  if (!memo) return;
+  await navigator.clipboard.writeText(
+    memo.title.trim() ? `${memo.title.trim()}\n\n${memo.body}` : memo.body
+  );
+  $("memoStatus").textContent = "コピーしました。";
+}
+
 function setSyncStatus(text) {
   const el = $("syncStatus");
   if (el) el.textContent = text;
@@ -646,7 +924,9 @@ async function encryptSyncPayload(passphrase, salt) {
     version:1,
     exportedAt:new Date().toISOString(),
     conversations,
-    deletedConversations
+    deletedConversations,
+    memos,
+    deletedMemos
   };
   const key = await deriveSyncKey(passphrase, salt);
   const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -717,6 +997,43 @@ function mergeSyncPayload(remote) {
   }
   history = activeConversation().messages;
   saveDeletedConversations();
+
+  const remoteMemos = Array.isArray(remote?.memos)
+    ? remote.memos.map(normalizeMemo).filter(Boolean)
+    : [];
+  const remoteDeletedMemos = Array.isArray(remote?.deletedMemos)
+    ? remote.deletedMemos.filter(d =>
+        d && typeof d.id === "string" && typeof d.deletedAt === "string")
+    : [];
+  const memoById = new Map();
+  for (const memo of [...remoteMemos, ...memos]) {
+    const existing = memoById.get(memo.id);
+    if (!existing || String(memo.updatedAt) > String(existing.updatedAt)) {
+      memoById.set(memo.id, memo);
+    }
+  }
+  const deletedMemoById = new Map();
+  for (const deleted of [...remoteDeletedMemos, ...deletedMemos]) {
+    const existing = deletedMemoById.get(deleted.id);
+    if (!existing || deleted.deletedAt > existing.deletedAt) {
+      deletedMemoById.set(deleted.id, deleted);
+    }
+  }
+  const mergedMemos = [];
+  for (const memo of memoById.values()) {
+    const deleted = deletedMemoById.get(memo.id);
+    if (deleted && deleted.deletedAt >= memo.updatedAt) continue;
+    if (deleted) deletedMemoById.delete(memo.id);
+    mergedMemos.push(memo);
+  }
+  memos = mergedMemos;
+  deletedMemos = [...deletedMemoById.values()].slice(-500);
+  if (!memos.some(m => m.id === activeMemoId)) {
+    activeMemoId = [...memos]
+      .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))[0]?.id || "";
+  }
+  saveMemos();
+  if (!$("memoView").hidden) renderMemoEditor();
 }
 
 async function syncRequest(passphrase, body) {
@@ -728,6 +1045,9 @@ async function syncRequest(passphrase, body) {
   let data = null;
   try { data = await response.json(); } catch {}
   if (!response.ok) {
+    if (data?.error === "Sync record corrupted") {
+      throw new Error("Cloudflare KVの同期データが壊れているため、上書きせずに止めています。");
+    }
     if (data?.error === "Invalid messages") {
       throw new Error("Workerが同期に未対応です。worker.jsの更新とDeployが必要です。");
     }
@@ -915,6 +1235,7 @@ function showChat() {
 function showLogin(message = "") {
   currentPassphrase = "";
   closeDrawer();
+  closeMemoView();
   chatView.hidden = true;
   loginView.hidden = false;
   $("loginError").textContent = message;
@@ -1111,6 +1432,17 @@ $("loginForm").addEventListener("submit", async event => {
 });
 
 $("historyBtn").addEventListener("click", openDrawer);
+$("memoBtn").addEventListener("click", openMemoView);
+$("closeMemoBtn").addEventListener("click", closeMemoView);
+$("memoBackBtn").addEventListener("click", () =>
+  $("memoView").classList.remove("editing"));
+$("newMemoBtn").addEventListener("click", createMemo);
+$("memoSearch").addEventListener("input", renderMemoList);
+$("memoTitle").addEventListener("input", updateActiveMemo);
+$("memoBody").addEventListener("input", updateActiveMemo);
+$("memoDownloadBtn").addEventListener("click", downloadActiveMemo);
+$("memoCopyBtn").addEventListener("click", copyActiveMemo);
+$("memoDeleteBtn").addEventListener("click", deleteActiveMemo);
 $("closeDrawerBtn").addEventListener("click", closeDrawer);
 drawerOverlay.addEventListener("click", closeDrawer);
 $("newBtn").addEventListener("click", createConversation);
@@ -1150,7 +1482,9 @@ webSearchToggle.addEventListener("change", () => {
 
 applyConversationSettings();
 saveConversations();
+saveMemos();
 renderConversationList();
+renderMemoEditor();
 showLogin();
 resizePrompt();
 </script>
