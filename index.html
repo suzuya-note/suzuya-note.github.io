@@ -1470,13 +1470,17 @@ modelSelect.value = localStorage.getItem(STORAGE.model) || "claude-sonnet-5-5";
 if (!modelSelect.value) modelSelect.value = "claude-sonnet-5-5";
 modelSelect.addEventListener("change", () => {
   localStorage.setItem(STORAGE.model, modelSelect.value);
-  activeConversation().model = modelSelect.value;
+  const conversation = activeConversation();
+  conversation.model = modelSelect.value;
+  conversation.updatedAt = new Date().toISOString();
   saveConversations();
 });
 webSearchToggle.checked = localStorage.getItem(STORAGE.webSearch) !== "off";
 webSearchToggle.addEventListener("change", () => {
   localStorage.setItem(STORAGE.webSearch, webSearchToggle.checked ? "on" : "off");
-  activeConversation().webSearch = webSearchToggle.checked;
+  const conversation = activeConversation();
+  conversation.webSearch = webSearchToggle.checked;
+  conversation.updatedAt = new Date().toISOString();
   saveConversations();
 });
 
