@@ -156,6 +156,29 @@
     background:var(--panel);padding:8px 12px;
   }
   #memoDeleteBtn{color:var(--danger)}
+  .mode-btn.active{background:var(--user);border-color:var(--accent)}
+  #covibeView{flex:1;display:grid;grid-template-columns:250px 1fr;min-height:0}
+  #covibeSide{background:var(--panel);border-right:1px solid var(--border);padding:18px;overflow-y:auto}
+  #covibeSide h2{margin:0 0 16px;font-size:20px}
+  .covibe-status{line-height:1.9;font-size:14px}
+  .covibe-folders{border-top:1px solid var(--border);margin-top:18px;padding-top:14px;color:var(--muted);font-size:13px;line-height:1.8}
+  #covibeMain{display:flex;flex-direction:column;min-height:0}
+  #covibeMessages{flex:1;overflow-y:auto;padding:22px 14px}
+  #covibeMessagesInner{max-width:860px;margin:0 auto;display:flex;flex-direction:column;gap:18px}
+  #covibeApproval{max-width:860px;margin:0 auto 14px;width:calc(100% - 28px);border:1px solid var(--accent);background:var(--panel2);border-radius:14px;padding:14px}
+  #covibeApproval p{color:var(--muted);line-height:1.6}
+  #covibeApproval button{min-height:40px;border-radius:10px;padding:8px 14px;margin-right:8px}
+  #covibeApproveBtn{border:0;background:var(--accent);color:#fff;font-weight:700}
+  #covibeDenyBtn{border:1px solid var(--border);background:var(--panel)}
+  #covibeSendBtn{width:44px;height:44px;flex:0 0 44px;border:0;border-radius:50%;background:var(--accent);color:#fff;font-size:22px;font-weight:700}
+  #covibeSendBtn:disabled,#covibeStopBtn:disabled{opacity:.45;cursor:default}
+  @media (max-width:700px){
+    #covibeView{grid-template-columns:1fr;overflow-y:auto}
+    #covibeSide{border-right:0;border-bottom:1px solid var(--border);padding:14px}
+    #covibeSide h2{display:none}
+    .covibe-folders{display:none}
+    #covibeMain{min-height:520px}
+  }
   @media (max-width:700px){
     #memoView{grid-template-columns:1fr}
     #memoEditorPane{display:none}
@@ -224,9 +247,10 @@
 <section id="loginView">
   <form class="login-card" id="loginForm">
     <h1>Claude Chat</h1>
-    <p>合言葉を入力してください。合言葉は保存されません。開くたびに入力が必要です。</p>
+    <p>合言葉を入力してください。合言葉は保存されません。サイトを開くたびに入力が必要です。</p>
     <label for="passphrase">合言葉</label>
-    <input id="passphrase" type="password" autocomplete="off" required>
+    <input id="username" type="text" autocomplete="username" value="watanabe" hidden>
+    <input id="passphrase" type="password" autocomplete="current-password" required>
     <button class="primary" type="submit">開く</button>
     <div class="error" id="loginError" role="alert"></div>
   </form>
@@ -236,6 +260,8 @@
   <header>
     <button class="header-btn" id="historyBtn" type="button">履歴</button>
     <button class="header-btn" id="memoBtn" type="button">メモ</button>
+    <button class="header-btn mode-btn active" id="claudeModeBtn" type="button">Claude</button>
+    <button class="header-btn mode-btn" id="covibeModeBtn" type="button">co-vibe</button>
     <div class="title">Claude Chat</div>
     <select id="modelSelect" aria-label="AIモデル">
       <option value="claude-sonnet-5-5">Sonnet 5.5（標準）</option>
@@ -291,11 +317,43 @@
     </main>
   </section>
 
+  <section id="covibeView" hidden aria-label="co-vibe">
+    <aside id="covibeSide">
+      <h2>co-vibe</h2>
+      <div class="covibe-status" id="covibeStatus">
+        <div>● WSL：確認中</div>
+        <div>● co-vibe：確認中</div>
+        <div>● モデル：確認中</div>
+        <div>● 権限：読み取り専用</div>
+      </div>
+      <div class="covibe-folders">資料フォルダ<br>外へ出さない<br>外へ出してよい<br>記憶・履歴<br>成果物</div>
+    </aside>
+    <div id="covibeMain">
+      <div id="covibeMessages"><div id="covibeMessagesInner">
+        <div class="empty"><strong>co-vibe</strong>WSL内のco-vibeへ指示できます。<br>依頼はKV郵便受け経由でWSLへ届き、結果がここに表示されます。</div>
+      </div></div>
+      <div id="covibeApproval" hidden>
+        <strong>承認が必要です</strong>
+        <p id="covibeApprovalText"></p>
+        <button id="covibeApproveBtn" type="button">許可</button>
+        <button id="covibeDenyBtn" type="button">拒否</button>
+      </div>
+      <footer>
+        <div class="composer">
+          <textarea id="covibePrompt" rows="1" placeholder="co-vibeに指示する"></textarea>
+          <button class="header-btn" id="covibeStopBtn" type="button" disabled>停止</button>
+          <button id="covibeSendBtn" type="button" title="送信" aria-label="送信">↑</button>
+        </div>
+        <div class="hint">cheap戦略で実行します。依頼と結果はCloudflare KVに最大24時間残ります</div>
+      </footer>
+    </div>
+  </section>
+
   <main id="main">
     <div id="messages"></div>
   </main>
 
-  <footer>
+  <footer id="chatFooter">
     <div class="composer">
       <textarea id="prompt" rows="1" placeholder="Claudeにメッセージを送る"></textarea>
       <button id="sendBtn" type="button" title="送信" aria-label="送信">↑</button>
@@ -325,7 +383,8 @@ const STORAGE = {
   model: "claudeChat.model",
   webSearch: "claudeChat.webSearch"
 };
-// 以前の版で保存された合言葉があれば、読み込み時に削除する
+// 合言葉はブラウザに保存しない。サイトを開いている間だけメモリに保持し、
+// メッセージ送信のたびに再入力は求めない。以前の版で保存された値も消す。
 localStorage.removeItem("claudeChat.passphrase");
 let currentPassphrase = "";
 
@@ -1224,6 +1283,146 @@ function renderHistory() {
   scrollToBottom();
 }
 
+let covibeRunning = false;
+let covibeApprovalId = "";
+let covibeJobId = "";
+let covibeCostConfirmed = false;
+
+function setMode(mode) {
+  const covibe = mode === "covibe";
+  $("covibeView").hidden = !covibe;
+  $("main").hidden = covibe;
+  $("chatFooter").hidden = covibe;
+  $("claudeModeBtn").classList.toggle("active", !covibe);
+  $("covibeModeBtn").classList.toggle("active", covibe);
+  if (covibe) {
+    refreshCovibeStatus();
+    $("covibePrompt").focus();
+  } else {
+    promptEl.focus();
+  }
+}
+
+async function covibeRequest(body) {
+  const response = await fetch(WORKER_URL, {
+    method:"POST",
+    headers:{ "Content-Type":"application/json", "X-Passphrase":currentPassphrase },
+    body:JSON.stringify(body)
+  });
+  let data = null;
+  try { data = await response.json(); } catch {}
+  if (!response.ok) throw new Error(formatWorkerError(data, response.status));
+  return data;
+}
+
+function renderCovibeStatus(data) {
+  const configured = data?.configured !== false;
+  const wsl = !configured ? "郵便受け未設定" : data?.wsl ? "接続済み" : "接続待ち";
+  const installed = data?.covibeInstalled ? "設置済み" : "未設置";
+  const model = data?.model || "未設定";
+  const permission = data?.permission || "読み取り専用";
+  $("covibeStatus").innerHTML =
+    `<div>● WSL：${escapeHtml(wsl)}</div>` +
+    `<div>● co-vibe：${escapeHtml(installed)}</div>` +
+    `<div>● モデル：${escapeHtml(model)}</div>` +
+    `<div>● 権限：${escapeHtml(permission)}</div>`;
+}
+
+async function refreshCovibeStatus() {
+  if (!currentPassphrase) return;
+  try {
+    renderCovibeStatus(await covibeRequest({ action:"covibe_status" }));
+  } catch (error) {
+    renderCovibeStatus({ configured:false });
+    addCovibeMessage("assistant", `接続状態を確認できませんでした：${error?.message || error}`, true);
+  }
+}
+
+function addCovibeMessage(role, text, error = false) {
+  const inner = $("covibeMessagesInner");
+  inner.querySelector(".empty")?.remove();
+  const row = document.createElement("div");
+  row.className = `row ${role}`;
+  const bubble = document.createElement("div");
+  bubble.className = `bubble${error ? " error" : ""}`;
+  if (role === "assistant" && !error) bubble.innerHTML = renderMarkdown(text);
+  else bubble.textContent = text;
+  row.appendChild(bubble);
+  inner.appendChild(row);
+  $("covibeMessages").scrollTop = $("covibeMessages").scrollHeight;
+  return row;
+}
+
+async function sendCovibeMessage() {
+  if (covibeRunning) return;
+  const text = $("covibePrompt").value.trim();
+  if (!text) return;
+  if (!covibeCostConfirmed &&
+      !confirm("co-vibeをcheap戦略で実行します。API料金がかかります。依頼と結果はCloudflare KVに最大24時間残ります。実行しますか？")) return;
+  covibeCostConfirmed = true;
+  addCovibeMessage("user", text);
+  $("covibePrompt").value = "";
+  const waiting = addCovibeMessage("assistant", "WSLへ依頼を置いています…");
+  covibeRunning = true;
+  $("covibeSendBtn").disabled = true;
+  $("covibeStopBtn").disabled = false;
+  try {
+    const created = await covibeRequest({ action:"covibe_run", prompt:text, mode:"read_only" });
+    covibeJobId = created?.job?.id || "";
+    if (!covibeJobId) throw new Error("依頼番号を受け取れませんでした");
+    const deadline = Date.now() + 11 * 60 * 1000;
+    let job = created.job;
+    while (!["done", "failed", "stopped", "cancelled"].includes(job.status)) {
+      if (Date.now() > deadline) {
+        throw new Error("結果待ちが時間切れになりました。WSLが起きているか確認してください");
+      }
+      waiting.querySelector(".bubble").textContent =
+        job.status === "queued" ? "WSLが依頼を取りに来るのを待っています…" :
+        job.cancelRequested ? "停止を依頼しています…" :
+        "co-vibe実行中…";
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      const data = await covibeRequest({ action:"covibe_job_status", jobId:covibeJobId });
+      job = data.job;
+    }
+    waiting.remove();
+    if (job.status === "done") {
+      const tokenText = job.inputTokens || job.outputTokens
+        ? `\n\n入力${Number(job.inputTokens).toLocaleString()}／出力${Number(job.outputTokens).toLocaleString()}トークン`
+        : "";
+      addCovibeMessage("assistant", (job.text || "co-vibeから結果が返りませんでした。") + tokenText, !job.text);
+    } else if (job.status === "cancelled" || job.status === "stopped") {
+      addCovibeMessage("assistant", "停止しました。");
+    } else {
+      addCovibeMessage("assistant", `エラー：${job.error || "co-vibeの実行に失敗しました"}`, true);
+    }
+  } catch (error) {
+    waiting.remove();
+    addCovibeMessage("assistant", `エラー：${error?.message || error}`, true);
+  } finally {
+    covibeRunning = false;
+    covibeJobId = "";
+    $("covibeSendBtn").disabled = false;
+    $("covibeStopBtn").disabled = true;
+    refreshCovibeStatus();
+  }
+}
+
+async function stopCovibe() {
+  try { await covibeRequest({ action:"covibe_stop", jobId:covibeJobId }); }
+  catch (error) { addCovibeMessage("assistant", `停止できませんでした：${error?.message || error}`, true); }
+}
+
+async function decideCovibeApproval(approved) {
+  try {
+    await covibeRequest({ action:"covibe_approve", approvalId:covibeApprovalId, approved });
+    $("covibeApproval").hidden = true;
+    covibeApprovalId = "";
+    addCovibeMessage("assistant", approved ? "許可しました。" : "拒否しました。");
+  } catch (error) {
+    addCovibeMessage("assistant", `承認を送れませんでした：${error?.message || error}`, true);
+  }
+}
+
 function showChat() {
   loginView.hidden = true;
   chatView.hidden = false;
@@ -1234,8 +1433,10 @@ function showChat() {
 
 function showLogin(message = "") {
   currentPassphrase = "";
+  covibeCostConfirmed = false;
   closeDrawer();
   closeMemoView();
+  setMode("claude");
   chatView.hidden = true;
   loginView.hidden = false;
   $("loginError").textContent = message;
@@ -1433,6 +1634,18 @@ $("loginForm").addEventListener("submit", async event => {
 
 $("historyBtn").addEventListener("click", openDrawer);
 $("memoBtn").addEventListener("click", openMemoView);
+$("claudeModeBtn").addEventListener("click", () => setMode("claude"));
+$("covibeModeBtn").addEventListener("click", () => setMode("covibe"));
+$("covibeSendBtn").addEventListener("click", sendCovibeMessage);
+$("covibeStopBtn").addEventListener("click", stopCovibe);
+$("covibeApproveBtn").addEventListener("click", () => decideCovibeApproval(true));
+$("covibeDenyBtn").addEventListener("click", () => decideCovibeApproval(false));
+$("covibePrompt").addEventListener("keydown", event => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    sendCovibeMessage();
+  }
+});
 $("closeMemoBtn").addEventListener("click", closeMemoView);
 $("memoBackBtn").addEventListener("click", () =>
   $("memoView").classList.remove("editing"));
