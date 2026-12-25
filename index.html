@@ -43,6 +43,15 @@
   }
   .primary:hover{background:var(--accent-dark)}
   .error{color:var(--danger);min-height:1.5em;margin-top:12px;line-height:1.5}
+  #checkingView,#forbiddenView{
+    min-height:100%;display:flex;align-items:center;justify-content:center;padding:20px;
+  }
+  .status-card{
+    width:min(100%,420px);background:var(--panel);border:1px solid var(--border);
+    border-radius:22px;padding:28px;text-align:center;
+  }
+  .status-card h1{margin:0 0 8px;font-size:44px}
+  .status-card p{color:var(--muted);line-height:1.7;margin:0}
 
   /* チャット画面 */
   #chatView{height:100%;display:flex;flex-direction:column}
@@ -244,7 +253,20 @@
 </head>
 <body>
 
-<section id="loginView">
+<section id="checkingView">
+  <div class="status-card">
+    <p>接続元を確認中…</p>
+  </div>
+</section>
+
+<section id="forbiddenView" hidden>
+  <div class="status-card">
+    <h1>403</h1>
+    <p>Forbidden network<br>この接続元からは利用できません。</p>
+  </div>
+</section>
+
+<section id="loginView" hidden>
   <form class="login-card" id="loginForm">
     <h1>Claude Chat</h1>
     <p>合言葉を入力してください。合言葉は保存されません。サイトを開くたびに入力が必要です。</p>
@@ -1424,6 +1446,8 @@ async function decideCovibeApproval(approved) {
 }
 
 function showChat() {
+  $("checkingView").hidden = true;
+  $("forbiddenView").hidden = true;
   loginView.hidden = true;
   chatView.hidden = false;
   renderHistory();
@@ -1438,6 +1462,8 @@ function showLogin(message = "") {
   closeMemoView();
   setMode("claude");
   chatView.hidden = true;
+  $("checkingView").hidden = true;
+  $("forbiddenView").hidden = true;
   loginView.hidden = false;
   $("loginError").textContent = message;
   $("passphrase").value = "";
@@ -1468,6 +1494,37 @@ function formatWorkerError(data, status) {
   return data?.error?.message ||
     (typeof data?.error === "string" ? data.error : "") ||
     `HTTP ${status}`;
+}
+
+async function checkNetworkAccess() {
+  $("checkingView").hidden = false;
+  $("forbiddenView").hidden = true;
+  loginView.hidden = true;
+  chatView.hidden = true;
+  try {
+    const response = await fetch(WORKER_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "network_check" })
+    });
+    if (response.status === 403) {
+      $("checkingView").hidden = true;
+      $("forbiddenView").hidden = false;
+      return;
+    }
+    // network_check未対応の旧Workerでも、接続元確認を通った後は401になる。
+    if (response.ok || response.status === 401) {
+      showLogin();
+      return;
+    }
+    throw new Error(`HTTP ${response.status}`);
+  } catch (error) {
+    $("checkingView").hidden = true;
+    $("forbiddenView").hidden = false;
+    $("forbiddenView").querySelector("h1").textContent = "接続確認に失敗";
+    $("forbiddenView").querySelector("p").textContent =
+      "接続元を確認できませんでした。ページを再読み込みしてください。";
+  }
 }
 
 async function verifyPassphrase(passphrase) {
@@ -1667,7 +1724,7 @@ $("downloadAllBtn").addEventListener("click", downloadAllConversations);
 $("logoutBtn").addEventListener("click", () => {
   if (sending) return;
   if (!confirm("ログアウトしますか？会話履歴はこのブラウザと同期先に残ります。")) return;
-  showLogin();
+  checkNetworkAccess();
 });
 
 sendBtn.addEventListener("click", sendMessage);
@@ -1702,8 +1759,8 @@ saveConversations();
 saveMemos();
 renderConversationList();
 renderMemoEditor();
-showLogin();
 resizePrompt();
+checkNetworkAccess();
 </script>
 </body>
 </html>
