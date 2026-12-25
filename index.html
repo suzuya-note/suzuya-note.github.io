@@ -1,1079 +1,1771 @@
-// Cloudflare Workers 用の中継プログラム（合言葉ロックアウト＋会話同期版）
-// API キーとパスフレーズは Worker の「シークレット」に保存し、このファイルには書かない。
-//
-// 必須設定:
-//   ANTHROPIC_API_KEY  (Secret)  Anthropic の API キー
-//   APP_PASSPHRASE     (Secret)  自分だけが知る長い合言葉（16文字以上を推奨）
-//   ALLOWED_ORIGIN     (Text)    例: https://suzuya-note.github.io
-//                                  ※パス・末尾スラッシュなし
-//   AUTH_KV            (KV)      失敗回数・ロック状態と、ブラウザ側で暗号化された
-//                                  会話同期データを保存する KV namespace。
-//                                  Worker の Settings > Bindings で、
-//                                  bind 名を AUTH_KV にして接続する。
-//                                  既存の USAGE_KV がある場合は、それを共用してもよい。
-//
-// 任意設定:
-//   MODEL              (Text)    既定モデル。未設定なら下の DEFAULT_MODEL を使う
-//   ALLOWED_MODELS     (Text)    画面から選べるモデルをカンマ区切りで指定。
-//                                  未設定なら Sonnet / Opus / Haiku 5.5 を許可する。
-//                                  画面から任意のモデル名は指定できない。
-//   MAX_AUTH_FAILURES  (Text)    ロックするまでの失敗回数（既定 10）
-//   LOCKOUT_HOURS      (Text)    ロック時間（既定 3 時間）
-//   AUTH_FAILURE_WINDOW_MINUTES
-//                      (Text)    失敗回数を数える期間（既定 60 分）
-//   MAX_TOKENS         (Text)    1回の返答の上限。未設定なら 16000、最大でも 16000 に制限
-//   DAILY_LIMIT        (Text)    1日のリクエスト上限（既定 100）
-//   WEB_SEARCH_MAX_USES
-//                      (Text)    1回の返答でのWeb検索上限（既定 5、最大 10）
-//   RATE_LIMITER       (Binding) Cloudflare の Rate Limiting binding。bind 名を RATE_LIMITER にする
-//   COVIBE_SHARED_SECRET (Secret) WorkerとWSL側ポーラーだけが知る共有秘密。
-//                                  32文字以上。合言葉とは別に用意し、ブラウザへは渡さない。
-//                                  KV郵便受け方式ではTunnel URLやドメインは不要。
-//   COVIBE_DAILY_LIMIT (Text)    co-vibe依頼の1日上限（既定 20）
-//   ALLOWED_IPS        (Text)    逆引き条件とは別に許可する接続元IP。
-//                                  カンマ区切りで複数指定でき、CIDR範囲も可。家の出口IP用。
-//   ALLOWED_REVERSE_DNS_SUFFIX (Text)
-//                                  ブラウザ接続を許可する逆引きホスト名の末尾。
-//                                  既定は .ap-northeast-1.compute.amazonaws.com。
-//                                  緊急時に制限を止める場合だけ off を設定する。
-//
-// 入口制限の仕様:
-//   - ブラウザ接続は、接続元IPの逆引きホスト名が
-//     .ap-northeast-1.compute.amazonaws.com で終わり、そのホスト名を
-//     正引きすると接続元IPに戻る場合だけ許可する。
-//   - これは会社PCだけではなく、AWS東京リージョンの出口全体を許可する。
-//   - ALLOWED_IPSに登録したIPも許可する。
-//   - 合言葉確認はその後にも行う。
-//   - WSL郵便受けの共有秘密接続は、この入口制限の対象外。
-//
-// ロックアウトの仕様:
-//   - 同じ IP アドレスから、60 分以内に合言葉を 10 回間違えると 3 時間ロックする
-//   - ロック中は、正しい合言葉でも 429 を返して API を呼ばない
-//   - 正しい合言葉で成功すると、その IP の失敗回数をリセットする
-//   - IP アドレスそのものは KV に保存せず、SHA-256 ハッシュをキーにする
-//   - KV は結果整合性のため、同時多発的な試行では 10 回を少し超える場合がある
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Claude Chat</title>
+<style>
+  :root{
+    color-scheme:dark;
+    --bg:#1f1e1d; --panel:#2b2a28; --panel2:#35332f; --text:#f3f0e9;
+    --muted:#aaa49a; --accent:#d97757; --accent-dark:#bd5f3f;
+    --border:#45423d; --user:#7a4636; --danger:#e07a6b;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0;background:var(--bg);color:var(--text);
+    font-family:system-ui,-apple-system,"Segoe UI","Hiragino Sans","Noto Sans JP",sans-serif;
+  }
+  button,input,textarea,select{font:inherit;color:var(--text)}
+  button{cursor:pointer}
+  [hidden]{display:none !important}
 
-const DEFAULT_MODEL = "claude-sonnet-5-5";
-const DEFAULT_ALLOWED_MODELS = [
-  "claude-sonnet-5-5",
-  "claude-opus-5-5",
-  "claude-haiku-5-5",
-];
-const DEFAULT_MAX_TOKENS = 16000;
-const MAX_TOKENS_CAP = 16000;
-const MAX_MESSAGES = 60;
-const MAX_BODY_CHARS = 200000;
-const MAX_SYNC_BODY_CHARS = 2000000;
-const SYNC_KV_KEY = "sync:conversations:v1";
-const COVIBE_INDEX_KEY = "covibe:index:v1";
-const COVIBE_STATUS_KEY = "covibe:status:v1";
-const COVIBE_JOB_TTL_SECONDS = 24 * 60 * 60;
-const COVIBE_HEARTBEAT_FRESH_MS = 30000;
-const COVIBE_CLAIM_STALE_MS = 20 * 60 * 1000;
-const AUTH_FAILURE_DELAY_MS = 600;
-const DEFAULT_MAX_AUTH_FAILURES = 10;
-const DEFAULT_LOCKOUT_HOURS = 3;
-const DEFAULT_AUTH_FAILURE_WINDOW_MINUTES = 60;
-const DEFAULT_ALLOWED_REVERSE_DNS_SUFFIX =
-  ".ap-northeast-1.compute.amazonaws.com";
-const REVERSE_DNS_CACHE = new Map();
+  /* 合言葉の入力画面 */
+  #loginView{
+    min-height:100%;display:flex;align-items:center;justify-content:center;padding:20px;
+  }
+  .login-card{
+    width:min(100%,420px);background:var(--panel);border:1px solid var(--border);
+    border-radius:22px;padding:28px;
+  }
+  .login-card h1{margin:0 0 8px;font-size:26px}
+  .login-card p{color:var(--muted);line-height:1.7;margin:0 0 20px}
+  .login-card label{display:block;font-weight:600;margin-bottom:8px}
+  .login-card input{
+    width:100%;background:#1b1a19;border:1px solid var(--border);border-radius:12px;
+    padding:12px;outline:0;
+  }
+  .login-card input:focus{border-color:var(--accent)}
+  .primary{
+    width:100%;margin-top:16px;border:0;border-radius:12px;padding:12px;
+    background:var(--accent);color:#fff;font-weight:700;
+  }
+  .primary:hover{background:var(--accent-dark)}
+  .error{color:var(--danger);min-height:1.5em;margin-top:12px;line-height:1.5}
+  #checkingView,#forbiddenView{
+    min-height:100%;display:flex;align-items:center;justify-content:center;padding:20px;
+  }
+  .status-card{
+    width:min(100%,420px);background:var(--panel);border:1px solid var(--border);
+    border-radius:22px;padding:28px;text-align:center;
+  }
+  .status-card h1{margin:0 0 8px;font-size:44px}
+  .status-card p{color:var(--muted);line-height:1.7;margin:0}
 
-export default {
-  async fetch(request, env) {
-    const allowed = (env.ALLOWED_ORIGIN || "").trim();
-    const cors = {
-      "Access-Control-Allow-Origin": allowed,
-      "Access-Control-Allow-Headers": "Content-Type, X-Passphrase, X-Covibe-Secret",
-      "Access-Control-Allow-Methods": "POST, OPTIONS",
-      "Vary": "Origin",
-    };
+  /* チャット画面 */
+  #chatView{height:100%;display:flex;flex-direction:column}
+  header{
+    display:flex;align-items:center;gap:8px;padding:10px 14px;
+    border-bottom:1px solid var(--border);background:rgba(31,30,29,.96);
+  }
+  header .title{font-weight:700;margin-right:auto}
+  #modelSelect{
+    min-height:40px;max-width:42vw;background:var(--panel);
+    border:1px solid var(--border);border-radius:12px;padding:8px;
+  }
+  .header-btn{
+    min-height:40px;border:1px solid var(--border);border-radius:12px;
+    background:var(--panel);padding:8px 12px;
+  }
+  .header-btn:hover{background:var(--panel2)}
+  .web-search-toggle{
+    min-height:40px;display:flex;align-items:center;gap:6px;
+    border:1px solid var(--border);border-radius:12px;
+    background:var(--panel);padding:8px 10px;white-space:nowrap;cursor:pointer;
+  }
+  .web-search-toggle input{width:16px;height:16px;accent-color:var(--accent)}
+  #drawerOverlay{
+    position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:20;
+  }
+  #historyDrawer{
+    position:fixed;top:0;left:0;bottom:0;width:min(88vw,360px);z-index:21;
+    background:var(--panel);border-right:1px solid var(--border);
+    display:flex;flex-direction:column;box-shadow:12px 0 32px rgba(0,0,0,.35);
+  }
+  .drawer-head{
+    display:flex;align-items:center;gap:8px;padding:14px;
+    border-bottom:1px solid var(--border);
+  }
+  .drawer-head strong{margin-right:auto;font-size:18px}
+  .drawer-actions{display:flex;gap:8px;padding:12px 14px;border-bottom:1px solid var(--border)}
+  .drawer-actions button{
+    flex:1;min-height:40px;border:1px solid var(--border);border-radius:12px;
+    background:var(--panel2);padding:8px;
+  }
+  #conversationList{flex:1;overflow-y:auto;padding:10px}
+  .conversation-item{
+    border:1px solid transparent;border-radius:14px;padding:10px;margin-bottom:6px;
+  }
+  .conversation-item.active{background:var(--panel2);border-color:var(--border)}
+  .conversation-main{
+    width:100%;border:0;background:transparent;text-align:left;padding:0;
+  }
+  .conversation-title{
+    display:block;font-weight:600;line-height:1.45;overflow-wrap:anywhere;
+  }
+  .conversation-date{display:block;color:var(--muted);font-size:12px;margin-top:4px}
+  .conversation-actions{display:flex;gap:4px;margin-top:7px}
+  .conversation-actions button{
+    border:0;background:transparent;color:var(--muted);font-size:12px;padding:3px 5px;
+  }
+  .conversation-actions button:hover{color:var(--text)}
+  .drawer-note{color:var(--muted);font-size:12px;line-height:1.6;padding:12px 14px;border-top:1px solid var(--border)}
+  #syncStatus{color:var(--muted);font-size:12px;padding:0 14px 12px;line-height:1.5}
+  #memoView{
+    position:fixed;inset:0;z-index:30;background:var(--bg);
+    display:grid;grid-template-columns:320px 1fr;
+  }
+  #memoListPane{
+    border-right:1px solid var(--border);background:var(--panel);
+    display:flex;flex-direction:column;min-height:0;
+  }
+  .memo-list-head{
+    display:flex;align-items:center;gap:8px;padding:14px;
+    border-bottom:1px solid var(--border);
+  }
+  .memo-list-head strong{margin-right:auto;font-size:20px}
+  .memo-primary{
+    min-height:40px;border:0;border-radius:12px;background:var(--accent);
+    color:#fff;font-weight:700;padding:8px 12px;
+  }
+  #memoSearch{
+    margin:12px 14px 4px;background:#1b1a19;border:1px solid var(--border);
+    border-radius:12px;padding:11px;outline:0;
+  }
+  #memoSearch:focus{border-color:var(--accent)}
+  #memoList{flex:1;overflow-y:auto;padding:10px}
+  .memo-item{
+    width:100%;text-align:left;border:1px solid transparent;border-radius:14px;
+    background:transparent;padding:11px;margin-bottom:6px;
+  }
+  .memo-item.active{background:var(--panel2);border-color:var(--border)}
+  .memo-item-title{display:block;font-weight:700;line-height:1.45;overflow-wrap:anywhere}
+  .memo-item-preview{
+    display:block;color:var(--muted);font-size:12px;line-height:1.5;margin-top:5px;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  }
+  .memo-item-date{display:block;color:var(--muted);font-size:11px;margin-top:7px}
+  .memo-empty{color:var(--muted);line-height:1.7;padding:14px}
+  #memoEditorPane{display:flex;flex-direction:column;min-height:0;padding:18px}
+  .memo-editor-head{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+  #memoBackBtn{display:none}
+  #memoTitle{
+    width:100%;background:transparent;border:0;border-bottom:1px solid var(--border);
+    font-size:24px;font-weight:700;padding:8px 2px 14px;outline:0;
+  }
+  #memoStatus{color:var(--muted);font-size:12px;margin:10px 0}
+  #memoBody{
+    flex:1;width:100%;min-height:240px;background:transparent;border:0;outline:0;
+    resize:none;line-height:1.9;padding:8px 2px;
+  }
+  .memo-actions{display:flex;gap:8px;padding-top:14px;border-top:1px solid var(--border)}
+  .memo-actions button{
+    min-height:40px;border:1px solid var(--border);border-radius:12px;
+    background:var(--panel);padding:8px 12px;
+  }
+  #memoDeleteBtn{color:var(--danger)}
+  .mode-btn.active{background:var(--user);border-color:var(--accent)}
+  #covibeView{flex:1;display:grid;grid-template-columns:250px 1fr;min-height:0}
+  #covibeSide{background:var(--panel);border-right:1px solid var(--border);padding:18px;overflow-y:auto}
+  #covibeSide h2{margin:0 0 16px;font-size:20px}
+  .covibe-status{line-height:1.9;font-size:14px}
+  .covibe-folders{border-top:1px solid var(--border);margin-top:18px;padding-top:14px;color:var(--muted);font-size:13px;line-height:1.8}
+  #covibeMain{display:flex;flex-direction:column;min-height:0}
+  #covibeMessages{flex:1;overflow-y:auto;padding:22px 14px}
+  #covibeMessagesInner{max-width:860px;margin:0 auto;display:flex;flex-direction:column;gap:18px}
+  #covibeApproval{max-width:860px;margin:0 auto 14px;width:calc(100% - 28px);border:1px solid var(--accent);background:var(--panel2);border-radius:14px;padding:14px}
+  #covibeApproval p{color:var(--muted);line-height:1.6}
+  #covibeApproval button{min-height:40px;border-radius:10px;padding:8px 14px;margin-right:8px}
+  #covibeApproveBtn{border:0;background:var(--accent);color:#fff;font-weight:700}
+  #covibeDenyBtn{border:1px solid var(--border);background:var(--panel)}
+  #covibeSendBtn{width:44px;height:44px;flex:0 0 44px;border:0;border-radius:50%;background:var(--accent);color:#fff;font-size:22px;font-weight:700}
+  #covibeSendBtn:disabled,#covibeStopBtn:disabled{opacity:.45;cursor:default}
+  @media (max-width:700px){
+    #covibeView{grid-template-columns:1fr;overflow-y:auto}
+    #covibeSide{border-right:0;border-bottom:1px solid var(--border);padding:14px}
+    #covibeSide h2{display:none}
+    .covibe-folders{display:none}
+    #covibeMain{min-height:520px}
+  }
+  @media (max-width:700px){
+    #memoView{grid-template-columns:1fr}
+    #memoEditorPane{display:none}
+    #memoView.editing #memoListPane{display:none}
+    #memoView.editing #memoEditorPane{display:flex}
+    #memoBackBtn{display:block}
+  }
+  main{flex:1;overflow-y:auto;padding:22px 14px 28px}
+  #messages{max-width:860px;margin:0 auto;display:flex;flex-direction:column;gap:18px}
+  .empty{color:var(--muted);text-align:center;margin-top:18vh;line-height:1.8}
+  .empty strong{display:block;color:var(--text);font-size:24px;margin-bottom:8px}
+  .row{display:flex;flex-direction:column}
+  .row.user{align-items:flex-end}
+  .row.assistant{align-items:flex-start}
+  .bubble{
+    max-width:min(92%,760px);padding:13px 16px;border-radius:18px;
+    line-height:1.75;overflow-wrap:anywhere;
+  }
+  .user .bubble{background:var(--user);border-bottom-right-radius:6px;white-space:pre-wrap}
+  .assistant .bubble{background:var(--panel);border:1px solid var(--border);border-bottom-left-radius:6px}
+  .assistant .bubble>:first-child{margin-top:0}
+  .assistant .bubble>:last-child{margin-bottom:0}
+  .assistant pre{
+    background:#171716;border:1px solid var(--border);border-radius:12px;
+    padding:12px;overflow-x:auto;white-space:pre;
+  }
+  .assistant code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.92em}
+  .assistant :not(pre)>code{background:#171716;border-radius:5px;padding:1px 5px}
+  .assistant a{color:#f0a58c}
+  .meta{margin-top:5px}
+  .meta button{border:0;background:transparent;color:var(--muted);padding:2px 4px;font-size:12px}
+  .meta button:hover{color:var(--text)}
+  .bubble.error{color:var(--danger);white-space:pre-wrap}
+  footer{
+    border-top:1px solid var(--border);background:rgba(31,30,29,.98);
+    padding:12px 14px calc(12px + env(safe-area-inset-bottom));
+  }
+  .composer{
+    max-width:860px;margin:0 auto;display:flex;gap:10px;align-items:flex-end;
+    background:var(--panel);border:1px solid var(--border);border-radius:20px;padding:8px;
+  }
+  textarea{
+    flex:1;min-height:44px;max-height:180px;resize:none;border:0;outline:0;
+    background:transparent;padding:10px 8px;line-height:1.5;
+  }
+  #sendBtn{
+    width:44px;height:44px;flex:0 0 44px;border:0;border-radius:50%;
+    background:var(--accent);color:#fff;font-size:22px;font-weight:700;
+  }
+  #sendBtn:hover{background:var(--accent-dark)}
+  #sendBtn:disabled{opacity:.45;cursor:default}
+  .hint{max-width:860px;margin:7px auto 0;color:var(--muted);font-size:12px;text-align:center}
+  @media (max-width:560px){
+    .bubble{max-width:96%}
+    header .title{display:none}
+    header{gap:5px;padding:9px 8px}
+    #modelSelect{max-width:30vw;margin-right:auto;padding:7px 4px}
+    .web-search-toggle{padding:8px 6px}
+    .web-search-toggle span{display:none}
+    .header-btn{padding:8px 6px;font-size:13px;white-space:nowrap}
+  }
+</style>
+</head>
+<body>
 
-    if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: cors });
-    }
-    if (request.method !== "POST") {
-      return json({ error: "Method not allowed" }, 405, cors);
-    }
+<section id="checkingView">
+  <div class="status-card">
+    <p>接続元を確認中…</p>
+  </div>
+</section>
 
-    // 1. 設定不足の確認（値そのものは返さない）
-    // APIキーをコピーした際に改行・空白が混ざっても使えるよう取り除く。
-    // 合言葉は意図した空白を変えないため、前後の改行だけを取り除く。
-    const apiKey = String(env.ANTHROPIC_API_KEY || "").replace(/\s+/g, "");
-    const appPassphrase = String(env.APP_PASSPHRASE || "").replace(
-      /^[\r\n]+|[\r\n]+$/g,
-      ""
-    );
-    const authKv = env.AUTH_KV || env.USAGE_KV;
-    const missing = [];
-    if (!apiKey) missing.push("ANTHROPIC_API_KEY");
-    if (!appPassphrase) missing.push("APP_PASSPHRASE");
-    if (!/^https:\/\/[^/]+$/.test(allowed)) missing.push("ALLOWED_ORIGIN");
-    if (!authKv) missing.push("AUTH_KV");
-    if (missing.length > 0) {
-      return json(
-        { error: "Worker is not configured", missing },
-        500,
-        cors
-      );
-    }
+<section id="forbiddenView" hidden>
+  <div class="status-card">
+    <h1>403</h1>
+    <p>Forbidden network<br>この接続元からは利用できません。</p>
+    <p id="forbiddenIp" style="margin-top:14px;overflow-wrap:anywhere"></p>
+  </div>
+</section>
 
-    // 2. レート制限（binding がある場合のみ）
-    const ip = request.headers.get("CF-Connecting-IP") || "unknown";
-    if (env.RATE_LIMITER && typeof env.RATE_LIMITER.limit === "function") {
-      try {
-        const { success } = await env.RATE_LIMITER.limit({ key: ip });
-        if (!success) {
-          return json({ error: "Too many requests" }, 429, {
-            ...cors,
-            "Retry-After": "60",
-          });
-        }
-      } catch {
-        // レート制限側の障害でチャット自体を止めない
-      }
-    }
+<section id="loginView" hidden>
+  <form class="login-card" id="loginForm">
+    <h1>Claude Chat</h1>
+    <p>合言葉を入力してください。合言葉は保存されません。サイトを開くたびに入力が必要です。</p>
+    <label for="passphrase">合言葉</label>
+    <input id="username" type="text" autocomplete="username" value="watanabe" hidden>
+    <input id="passphrase" type="password" autocomplete="current-password" required>
+    <button class="primary" type="submit">開く</button>
+    <div class="error" id="loginError" role="alert"></div>
+  </form>
+</section>
 
-    // 入力を先に読む。WSL側ポーラーは合言葉ではなく共有秘密で認証する。
-    let body;
-    try {
-      const raw = await request.text();
-      if (raw.length > MAX_SYNC_BODY_CHARS) {
-        return json({ error: "Request too large" }, 413, cors);
-      }
-      body = JSON.parse(raw);
-      const isSyncPut = body && body.action === "sync_put";
-      if (!isSyncPut && raw.length > MAX_BODY_CHARS) {
-        return json({ error: "Request too large" }, 413, cors);
-      }
-    } catch {
-      return json({ error: "Invalid JSON" }, 400, cors);
-    }
+<section id="chatView" hidden>
+  <header>
+    <button class="header-btn" id="historyBtn" type="button">履歴</button>
+    <button class="header-btn" id="memoBtn" type="button">メモ</button>
+    <button class="header-btn mode-btn active" id="claudeModeBtn" type="button">Claude</button>
+    <button class="header-btn mode-btn" id="covibeModeBtn" type="button">co-vibe</button>
+    <div class="title">Claude Chat</div>
+    <select id="modelSelect" aria-label="AIモデル">
+      <option value="claude-sonnet-5-5">Sonnet 5.5（標準）</option>
+      <option value="claude-opus-5-5">Opus 5.5（高性能）</option>
+      <option value="claude-haiku-5-5">Haiku 5.5（高速・低コスト）</option>
+    </select>
+    <label class="web-search-toggle" title="Web検索を使う">
+      <input id="webSearchToggle" type="checkbox" checked>
+      <span>Web検索</span>
+    </label>
+    <button class="header-btn" id="newBtn" type="button">新しい会話</button>
+    <button class="header-btn" id="downloadBtn" type="button">MD保存</button>
+    <button class="header-btn" id="logoutBtn" type="button">ログアウト</button>
+  </header>
 
-    if (body && typeof body.action === "string" &&
-        body.action.startsWith("covibe_wsl_")) {
-      return handleCovibeWsl(body, request, env, authKv, cors);
-    }
+  <div id="drawerOverlay" hidden></div>
+  <aside id="historyDrawer" hidden aria-label="会話履歴">
+    <div class="drawer-head">
+      <strong>会話履歴</strong>
+      <button class="header-btn" id="closeDrawerBtn" type="button">閉じる</button>
+    </div>
+    <div class="drawer-actions">
+      <button id="drawerNewBtn" type="button">新しい会話</button>
+      <button id="downloadAllBtn" type="button">全会話をMD保存</button>
+    </div>
+    <div id="syncStatus">同期は合言葉入力後に自動で行われます。</div>
+    <div id="conversationList"></div>
+    <div class="drawer-note">会話はこのブラウザとCloudflare KVに保存され、同じ合言葉で開いた端末同士で同期されます。KVには暗号化されたデータだけが入ります。</div>
+  </aside>
 
-    // ブラウザからのアクセス元を制限（補助的な対策。本当の防御は下のパスフレーズ）
-    if (request.headers.get("Origin") !== allowed) {
-      return json({ error: "Forbidden" }, 403, cors);
-    }
+  <section id="memoView" hidden aria-label="メモ">
+    <aside id="memoListPane">
+      <div class="memo-list-head">
+        <button class="header-btn" id="closeMemoBtn" type="button">戻る</button>
+        <strong>メモ</strong>
+        <button class="memo-primary" id="newMemoBtn" type="button">＋ 新規</button>
+      </div>
+      <input id="memoSearch" type="search" placeholder="メモを検索" autocomplete="off">
+      <div id="memoList"></div>
+    </aside>
+    <main id="memoEditorPane">
+      <div class="memo-editor-head">
+        <button class="header-btn" id="memoBackBtn" type="button">一覧へ</button>
+      </div>
+      <input id="memoTitle" type="text" placeholder="無題のメモ" autocomplete="off">
+      <div id="memoStatus">自動保存されます。</div>
+      <textarea id="memoBody" placeholder="なんでも自由に書けます"></textarea>
+      <div class="memo-actions">
+        <button id="memoDownloadBtn" type="button">MD保存</button>
+        <button id="memoCopyBtn" type="button">コピー</button>
+        <button id="memoDeleteBtn" type="button">削除</button>
+      </div>
+    </main>
+  </section>
 
-    // 会社PCの出口IPは変わるため、IPそのものではなく逆引きホスト名の末尾で絞る。
-    // 逆引きだけでは偽装余地があるため、正引きして接続元IPに戻ることも確認する。
-    if (!(await isAllowedReverseDns(ip, env))) {
-      return json({ error: "Forbidden network", ip }, 403, cors);
-    }
+  <section id="covibeView" hidden aria-label="co-vibe">
+    <aside id="covibeSide">
+      <h2>co-vibe</h2>
+      <div class="covibe-status" id="covibeStatus">
+        <div>● WSL：確認中</div>
+        <div>● co-vibe：確認中</div>
+        <div>● モデル：確認中</div>
+        <div>● 権限：読み取り専用</div>
+      </div>
+      <div class="covibe-folders">資料フォルダ<br>外へ出さない<br>外へ出してよい<br>記憶・履歴<br>成果物</div>
+    </aside>
+    <div id="covibeMain">
+      <div id="covibeMessages"><div id="covibeMessagesInner">
+        <div class="empty"><strong>co-vibe</strong>WSL内のco-vibeへ指示できます。<br>依頼はKV郵便受け経由でWSLへ届き、結果がここに表示されます。</div>
+      </div></div>
+      <div id="covibeApproval" hidden>
+        <strong>承認が必要です</strong>
+        <p id="covibeApprovalText"></p>
+        <button id="covibeApproveBtn" type="button">許可</button>
+        <button id="covibeDenyBtn" type="button">拒否</button>
+      </div>
+      <footer>
+        <div class="composer">
+          <textarea id="covibePrompt" rows="1" placeholder="co-vibeに指示する"></textarea>
+          <button class="header-btn" id="covibeStopBtn" type="button" disabled>停止</button>
+          <button id="covibeSendBtn" type="button" title="送信" aria-label="送信">↑</button>
+        </div>
+        <div class="hint">cheap戦略で実行します。依頼と結果はCloudflare KVに最大24時間残ります</div>
+      </footer>
+    </div>
+  </section>
 
-    // サイトを開いた時点の接続元確認。合言葉はまだ確認しない。
-    if (body && body.action === "network_check") {
-      return json({ ok: true }, 200, cors);
-    }
+  <main id="main">
+    <div id="messages"></div>
+  </main>
 
-    // 3. 合言葉の失敗回数とロック状態を確認する
-    const maxAuthFailures = Math.min(
-      positiveInt(env.MAX_AUTH_FAILURES, DEFAULT_MAX_AUTH_FAILURES),
-      100
-    );
-    const lockoutMs =
-      Math.min(
-        positiveNumber(env.LOCKOUT_HOURS, DEFAULT_LOCKOUT_HOURS),
-        24
-      ) *
-      60 *
-      60 *
-      1000;
-    const failureWindowMs =
-      Math.min(
-        positiveInt(
-          env.AUTH_FAILURE_WINDOW_MINUTES,
-          DEFAULT_AUTH_FAILURE_WINDOW_MINUTES
-        ),
-        24 * 60
-      ) *
-      60 *
-      1000;
-    const now = Date.now();
-    const authKey = `auth-failures:${await sha256Hex(ip)}`;
+  <footer id="chatFooter">
+    <div class="composer">
+      <textarea id="prompt" rows="1" placeholder="Claudeにメッセージを送る"></textarea>
+      <button id="sendBtn" type="button" title="送信" aria-label="送信">↑</button>
+    </div>
+    <div class="hint">Enterで送信、Shift+Enterで改行</div>
+  </footer>
+</section>
 
-    let authState;
-    try {
-      authState = parseAuthState(await authKv.get(authKey));
-    } catch {
-      // ロック状態を確認できないときは、迂回を防ぐため API を呼ばない
-      return json({ error: "Authentication state unavailable" }, 503, cors);
-    }
+<script>
+"use strict";
 
-    if (authState.lockedUntil > now) {
-      const retryAfter = Math.max(
-        1,
-        Math.ceil((authState.lockedUntil - now) / 1000)
-      );
-      return json(
-        {
-          error: "Locked",
-          retryAfterSeconds: retryAfter,
-          lockedUntil: new Date(authState.lockedUntil).toISOString(),
-        },
-        429,
-        { ...cors, "Retry-After": String(retryAfter) }
-      );
-    }
+/*
+  ここを、デプロイした Cloudflare Worker の URL に書き換えてください。
+  例: "https://claude-chat.example.workers.dev"
+  APIキーや合言葉は、このファイルに書かないでください。
+*/
+const WORKER_URL = "https://suzuya-note-relay.suzuya-note.workers.dev";
 
-    if (
-      authState.failures > 0 &&
-      now - authState.firstFailureAt > failureWindowMs
-    ) {
-      authState = emptyAuthState();
-    }
-
-    // パスフレーズの確認
-    const pass = request.headers.get("X-Passphrase") || "";
-    if (!(await safeEqual(pass, appPassphrase))) {
-      const failures = authState.failures + 1;
-      const firstFailureAt =
-        authState.failures > 0 ? authState.firstFailureAt : now;
-      const lockedUntil =
-        failures >= maxAuthFailures ? now + lockoutMs : 0;
-      const ttlSeconds = Math.max(
-        60,
-        Math.ceil(
-          ((lockedUntil || firstFailureAt + failureWindowMs) - now) / 1000
-        ) + 60
-      );
-
-      try {
-        await authKv.put(
-          authKey,
-          JSON.stringify({ failures, firstFailureAt, lockedUntil }),
-          { expirationTtl: ttlSeconds }
-        );
-      } catch {
-        return json(
-          { error: "Authentication state unavailable" },
-          503,
-          cors
-        );
-      }
-
-      await sleep(AUTH_FAILURE_DELAY_MS);
-
-      if (lockedUntil > now) {
-        const retryAfter = Math.ceil(lockoutMs / 1000);
-        return json(
-          {
-            error: "Locked",
-            retryAfterSeconds: retryAfter,
-            lockedUntil: new Date(lockedUntil).toISOString(),
-          },
-          429,
-          { ...cors, "Retry-After": String(retryAfter) }
-        );
-      }
-
-      return json(
-        {
-          error: "Unauthorized",
-          attemptsRemaining: Math.max(0, maxAuthFailures - failures),
-        },
-        401,
-        cors
-      );
-    }
-
-    // 成功したら失敗回数をリセットする
-    if (authState.failures > 0 || authState.lockedUntil > 0) {
-      try {
-        await authKv.delete(authKey);
-      } catch {
-        // 削除に失敗しても、正しい合言葉の利用自体は止めない
-      }
-    }
-
-    if (body && body.action === "verify") {
-      return json({ ok: true }, 200, cors);
-    }
-
-    // co-vibe KV郵便受け。合言葉確認を通った後だけ依頼をKVへ置く。
-    // WSL側ポーラーが共有秘密で取りに来るため、Tunnelやドメインは不要。
-    if (body && typeof body.action === "string" &&
-        body.action.startsWith("covibe_")) {
-      return handleCovibeBrowser(body, env, authKv, cors);
-    }
-
-    // 会話同期。Workerは暗号文をそのままKVへ保存し、中身は読まない。
-    // 暗号化・復号は合言葉を持つブラウザ側だけで行う。
-    if (body && body.action === "sync_get") {
-      try {
-        const stored = await authKv.get(SYNC_KV_KEY);
-        let record = null;
-        if (stored) {
-          try {
-            record = JSON.parse(stored);
-          } catch {
-            // 壊れた同期データを「未保存」とみなして上書きしない
-            return json({ error: "Sync record corrupted" }, 500, cors);
-          }
-          const validRecord =
-            record &&
-            record.version === 1 &&
-            typeof record.salt === "string" &&
-            typeof record.iv === "string" &&
-            typeof record.ciphertext === "string" &&
-            record.ciphertext.length > 0;
-          if (!validRecord) {
-            return json({ error: "Sync record corrupted" }, 500, cors);
-          }
-        }
-        return json({ ok: true, record }, 200, cors);
-      } catch {
-        return json({ error: "Sync storage unavailable" }, 503, cors);
-      }
-    }
-
-    if (body && body.action === "sync_put") {
-      const record = body.record;
-      const validRecord =
-        record &&
-        record.version === 1 &&
-        typeof record.salt === "string" &&
-        record.salt.length >= 16 && record.salt.length <= 128 &&
-        typeof record.iv === "string" &&
-        record.iv.length >= 12 && record.iv.length <= 128 &&
-        typeof record.ciphertext === "string" &&
-        record.ciphertext.length > 0 &&
-        record.ciphertext.length <= 1900000 &&
-        /^[A-Za-z0-9+/=_-]+$/.test(record.salt) &&
-        /^[A-Za-z0-9+/=_-]+$/.test(record.iv) &&
-        /^[A-Za-z0-9+/=_-]+$/.test(record.ciphertext);
-      if (!validRecord) {
-        return json({ error: "Invalid sync record" }, 400, cors);
-      }
-      const storedRecord = {
-        version: 1,
-        salt: record.salt,
-        iv: record.iv,
-        ciphertext: record.ciphertext,
-        updatedAt: new Date().toISOString(),
-      };
-      try {
-        await authKv.put(SYNC_KV_KEY, JSON.stringify(storedRecord));
-      } catch {
-        return json({ error: "Sync storage unavailable" }, 503, cors);
-      }
-      return json({ ok: true, updatedAt: storedRecord.updatedAt }, 200, cors);
-    }
-
-    const messages = body && body.messages;
-    const valid =
-      Array.isArray(messages) &&
-      messages.length > 0 &&
-      messages.length <= MAX_MESSAGES &&
-      messages.every(
-        (m) =>
-          m &&
-          (m.role === "user" || m.role === "assistant") &&
-          typeof m.content === "string" &&
-          m.content.length > 0
-      );
-    if (!valid) {
-      return json({ error: "Invalid messages" }, 400, cors);
-    }
-
-    const allowedModels = parseAllowedModels(env.ALLOWED_MODELS);
-    const requestedModel =
-      typeof body.model === "string" && body.model.trim()
-        ? body.model.trim()
-        : env.MODEL || DEFAULT_MODEL;
-    if (!allowedModels.includes(requestedModel)) {
-      return json(
-        { error: "Model not allowed", allowedModels },
-        400,
-        cors
-      );
-    }
-
-    // 4. 1日あたりの上限
-    {
-      const limit = positiveInt(env.DAILY_LIMIT, 100);
-      const day = new Date().toISOString().slice(0, 10); // UTC の日付
-      const key = `count:${day}`;
-      try {
-        const current = Number((await authKv.get(key)) || "0");
-        if (current >= limit) {
-          return json(
-            { error: "Daily limit reached", limit },
-            429,
-            { ...cors, "Retry-After": "3600" }
-          );
-        }
-        // KV は厳密な同時実行制御ではないので、個人利用の目安としての上限
-        await authKv.put(key, String(current + 1), {
-          expirationTtl: 60 * 60 * 48,
-        });
-      } catch {
-        // KV の障害でチャット自体を止めない。料金の最終防衛は Anthropic Console の支出上限
-      }
-    }
-
-    const maxTokens = Math.min(
-      positiveInt(env.MAX_TOKENS, DEFAULT_MAX_TOKENS),
-      MAX_TOKENS_CAP
-    );
-    const webSearchRequested = body.webSearch !== false;
-    const webSearchMaxUses = Math.min(
-      positiveInt(env.WEB_SEARCH_MAX_USES, 5),
-      10
-    );
-
-    async function callAnthropic(useWebSearch) {
-      const workingMessages = messages.map((m) => ({
-        role: m.role,
-        content: m.content,
-      }));
-      const combinedContent = [];
-      let finalData = null;
-
-      // pause_turn の場合は、応答をそのまま戻して続きを生成させる
-      for (let attempt = 0; attempt < 4; attempt++) {
-        const requestBody = {
-          model: requestedModel,
-          max_tokens: maxTokens,
-          messages: workingMessages,
-          // 5.5系は既定で思考し、思考トークンもmax_tokensと料金に含まれる。
-          // 思考で上限を使い切って本文が空になるのを防ぐため、思考量を抑える。
-          output_config: { effort: "medium" },
-        };
-        if (requestedModel === "claude-sonnet-5-5") {
-          requestBody.thinking = { type: "between_tools" };
-        } else if (requestedModel === "claude-haiku-5-5") {
-          requestBody.thinking = { type: "disabled" };
-        }
-        // Opus 5.5は思考を切れないため、effort mediumと十分なmax_tokensで対応する。
-        if (useWebSearch) {
-          requestBody.tools = [
-            {
-              type: "web_search_20250305",
-              name: "web_search",
-              max_uses: webSearchMaxUses,
-            },
-          ];
-        }
-
-        let upstream;
-        try {
-          upstream = await fetch("https://api.anthropic.com/v1/messages", {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              "x-api-key": apiKey,
-              "anthropic-version": "2023-06-01",
-            },
-            body: JSON.stringify(requestBody),
-          });
-        } catch {
-          return {
-            ok: false,
-            status: 502,
-            detail: "Upstream unreachable",
-          };
-        }
-
-        const text = await upstream.text();
-        let data = null;
-        try {
-          data = JSON.parse(text);
-        } catch {
-          // JSONでない応答は下でエラーとして扱う
-        }
-
-        if (!upstream.ok) {
-          const detail =
-            data && data.error && typeof data.error.message === "string"
-              ? data.error.message.slice(0, 300)
-              : "Upstream error";
-          return { ok: false, status: upstream.status, detail };
-        }
-        if (!data || !Array.isArray(data.content)) {
-          return { ok: false, status: 502, detail: "Invalid upstream response" };
-        }
-
-        combinedContent.push(...data.content);
-        finalData = data;
-
-        if (data.stop_reason !== "pause_turn") break;
-        workingMessages.push({ role: "assistant", content: data.content });
-      }
-
-      return {
-        ok: true,
-        data: {
-          ...finalData,
-          content: combinedContent,
-          web_search_used: combinedContent.some(
-            (block) =>
-              block &&
-              block.type === "server_tool_use" &&
-              block.name === "web_search"
-          ),
-        },
-      };
-    }
-
-    let result = await callAnthropic(webSearchRequested);
-    let webSearchUnavailable = false;
-
-    // Console側でWeb検索が未有効な場合は、通常回答へ自動で切り替える
-    if (
-      !result.ok &&
-      webSearchRequested &&
-      (result.status === 400 || result.status === 403) &&
-      /web[_ ]search/i.test(result.detail)
-    ) {
-      webSearchUnavailable = true;
-      result = await callAnthropic(false);
-    }
-
-    if (!result.ok) {
-      // Anthropic側の401/403を合言葉エラーと混同しないよう502に変換する
-      const status =
-        result.status === 401 || result.status === 403 ? 502 : result.status;
-      return json({ error: result.detail }, status, cors);
-    }
-
-    return json(
-      { ...result.data, web_search_unavailable: webSearchUnavailable },
-      200,
-      cors
-    );
-  },
+const STORAGE = {
+  history: "claudeChat.history",
+  conversations: "claudeChat.conversations",
+  activeConversation: "claudeChat.activeConversation",
+  deletedConversations: "claudeChat.deletedConversations",
+  memos: "claudeChat.memos",
+  activeMemo: "claudeChat.activeMemo",
+  deletedMemos: "claudeChat.deletedMemos",
+  model: "claudeChat.model",
+  webSearch: "claudeChat.webSearch"
 };
+// 合言葉はブラウザに保存しない。サイトを開いている間だけメモリに保持し、
+// メッセージ送信のたびに再入力は求めない。以前の版で保存された値も消す。
+localStorage.removeItem("claudeChat.passphrase");
+let currentPassphrase = "";
 
+const $ = (id) => document.getElementById(id);
+const loginView = $("loginView");
+const chatView = $("chatView");
+const messagesEl = $("messages");
+const mainEl = $("main");
+const promptEl = $("prompt");
+const sendBtn = $("sendBtn");
+const modelSelect = $("modelSelect");
+const webSearchToggle = $("webSearchToggle");
+const historyDrawer = $("historyDrawer");
+const drawerOverlay = $("drawerOverlay");
+const conversationListEl = $("conversationList");
 
-function covibeSecret(env) {
-  const secret = String(env.COVIBE_SHARED_SECRET || "").replace(/\s+/g, "");
-  return secret.length >= 32 ? secret : "";
+let conversations = loadConversations();
+let activeConversationId = loadActiveConversationId();
+let history = activeConversation().messages;
+let sending = false;
+let storageWarningShown = false;
+let deletedConversations = loadDeletedConversations();
+let memos = loadMemos();
+let activeMemoId = loadActiveMemoId();
+let deletedMemos = loadDeletedMemos();
+let syncTimer = null;
+let syncing = false;
+let syncQueued = false;
+let applyingSync = false;
+let syncKeyCache = null;
+
+function makeId() {
+  return globalThis.crypto?.randomUUID?.() ||
+    `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
-function covibeJobKey(id) {
-  return `covibe:job:${id}`;
+function titleFromMessages(messages) {
+  const firstUser = messages.find(m => m.role === "user");
+  if (!firstUser) return "新しい会話";
+  const title = firstUser.content.replace(/\s+/g, " ").trim();
+  return title.length > 42 ? `${title.slice(0, 42)}…` : title;
 }
 
-function validCovibeJobId(id) {
-  return typeof id === "string" &&
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id);
+function normalizeMessages(value) {
+  return Array.isArray(value)
+    ? value.filter(m => m &&
+        (m.role === "user" || m.role === "assistant") &&
+        typeof m.content === "string" && m.content)
+      .map(m => ({
+        role:m.role,
+        content:m.content,
+        ...(typeof m.createdAt === "string" ? { createdAt:m.createdAt } : {})
+      }))
+    : [];
 }
 
-async function readCovibeJson(kv, key) {
-  const stored = await kv.get(key);
-  if (!stored) return null;
-  try {
-    const value = JSON.parse(stored);
-    return value && typeof value === "object" ? value : null;
-  } catch {
-    return null;
-  }
-}
-
-async function readCovibeIndex(kv) {
-  const value = await readCovibeJson(kv, COVIBE_INDEX_KEY);
-  const ids = Array.isArray(value?.ids) ? value.ids : [];
-  return [...new Set(ids.filter(validCovibeJobId))].slice(-20);
-}
-
-async function writeCovibeIndex(kv, ids) {
-  const clean = [...new Set(ids.filter(validCovibeJobId))].slice(-20);
-  if (clean.length === 0) {
-    await kv.delete(COVIBE_INDEX_KEY);
-  } else {
-    await kv.put(COVIBE_INDEX_KEY, JSON.stringify({ ids: clean }), {
-      expirationTtl: COVIBE_JOB_TTL_SECONDS,
-    });
-  }
-  return clean;
-}
-
-async function writeCovibeJob(kv, job) {
-  await kv.put(covibeJobKey(job.id), JSON.stringify(job), {
-    expirationTtl: COVIBE_JOB_TTL_SECONDS,
-  });
-}
-
-function publicCovibeJob(job) {
-  if (!job) return null;
-  return {
-    id: job.id,
-    status: job.status,
-    text: typeof job.reply === "string" ? job.reply : "",
-    error: typeof job.error === "string" ? job.error : "",
-    inputTokens: Number(job.inputTokens || 0),
-    outputTokens: Number(job.outputTokens || 0),
-    taskId: typeof job.taskId === "string" ? job.taskId : "",
-    localRequestId: typeof job.localRequestId === "string" ? job.localRequestId : "",
-    cancelRequested: job.cancelRequested === true,
-    createdAt: job.createdAt || "",
-    updatedAt: job.updatedAt || "",
-  };
-}
-
-async function handleCovibeBrowser(body, env, kv, cors) {
-  const configured = Boolean(covibeSecret(env));
-  if (body.action === "covibe_status") {
-    const status = configured ? await readCovibeJson(kv, COVIBE_STATUS_KEY) : null;
-    const heartbeatAt = Date.parse(status?.heartbeatAt || "");
-    const fresh = Number.isFinite(heartbeatAt) &&
-      Date.now() - heartbeatAt <= COVIBE_HEARTBEAT_FRESH_MS;
-    return json({
-      ok: true,
-      configured,
-      wsl: fresh,
-      covibeInstalled: fresh && status?.covibeInstalled === true,
-      model: "cheap戦略",
-      permission: "読み取り中心（書き込み系は原則拒否）",
-      heartbeatAt: status?.heartbeatAt || "",
-    }, 200, cors);
-  }
-
-  if (!configured) {
-    return json({ error: "co-vibe mailbox is not configured" }, 503, cors);
-  }
-
-  if (body.action === "covibe_run") {
-    if (typeof body.prompt !== "string" || !body.prompt.trim() ||
-        body.prompt.length > 20000) {
-      return json({ error: "Invalid co-vibe prompt" }, 400, cors);
-    }
-
-    const ids = await readCovibeIndex(kv);
-    if (ids.length >= 3) {
-      return json({ error: "co-vibe queue is full" }, 429, cors);
-    }
-
-    const limit = Math.min(positiveInt(env.COVIBE_DAILY_LIMIT, 20), 100);
-    const day = new Date().toISOString().slice(0, 10);
-    const countKey = `covibe-count:${day}`;
-    const current = Number((await kv.get(countKey)) || "0");
-    if (current >= limit) {
-      return json({ error: "co-vibe daily limit reached", limit }, 429, cors);
-    }
-
-    const now = new Date().toISOString();
-    const job = {
-      id: crypto.randomUUID(),
-      status: "queued",
-      prompt: body.prompt,
-      strategy: "cheap",
-      mode: "read_only",
-      reply: "",
-      error: "",
-      inputTokens: 0,
-      outputTokens: 0,
-      taskId: "",
-      localRequestId: "",
-      cancelRequested: false,
-      createdAt: now,
-      updatedAt: now,
-      claimedAt: "",
-    };
-    await writeCovibeJob(kv, job);
-    await writeCovibeIndex(kv, [...ids, job.id]);
-    await kv.put(countKey, String(current + 1), {
-      expirationTtl: 60 * 60 * 48,
-    });
-    return json({ ok: true, job: publicCovibeJob(job) }, 202, cors);
-  }
-
-  if (body.action === "covibe_job_status") {
-    if (!validCovibeJobId(body.jobId)) {
-      return json({ error: "Invalid co-vibe job" }, 400, cors);
-    }
-    const job = await readCovibeJson(kv, covibeJobKey(body.jobId));
-    if (!job) return json({ error: "co-vibe job not found" }, 404, cors);
-    return json({ ok: true, job: publicCovibeJob(job) }, 200, cors);
-  }
-
-  if (body.action === "covibe_stop") {
-    if (!validCovibeJobId(body.jobId)) {
-      return json({ error: "Invalid co-vibe job" }, 400, cors);
-    }
-    const job = await readCovibeJson(kv, covibeJobKey(body.jobId));
-    if (!job) return json({ error: "co-vibe job not found" }, 404, cors);
-    if (["done", "failed", "stopped", "cancelled"].includes(job.status)) {
-      return json({ ok: true, job: publicCovibeJob(job) }, 200, cors);
-    }
-    job.cancelRequested = true;
-    job.updatedAt = new Date().toISOString();
-    if (job.status === "queued") {
-      job.status = "cancelled";
-      const ids = await readCovibeIndex(kv);
-      await writeCovibeIndex(kv, ids.filter((id) => id !== job.id));
-    }
-    await writeCovibeJob(kv, job);
-    return json({ ok: true, job: publicCovibeJob(job) }, 200, cors);
-  }
-
-  if (body.action === "covibe_approve") {
-    return json({ error: "co-vibe approval relay is not available" }, 501, cors);
-  }
-
-  return json({ error: "Invalid co-vibe action" }, 400, cors);
-}
-
-async function handleCovibeWsl(body, request, env, kv, cors) {
-  const secret = covibeSecret(env);
-  const supplied = request.headers.get("X-Covibe-Secret") || "";
-  if (!secret || !(await safeEqual(supplied, secret))) {
-    await sleep(AUTH_FAILURE_DELAY_MS);
-    return json({ error: "Unauthorized" }, 401, cors);
-  }
-
+function newConversation(messages = []) {
   const now = new Date().toISOString();
-  const status = {
-    heartbeatAt: now,
-    covibeInstalled: body.covibeInstalled === true,
-    workerVersion: String(body.workerVersion || "").slice(0, 40),
+  return {
+    id:makeId(),
+    title:titleFromMessages(messages),
+    titleCustom:false,
+    createdAt:now,
+    updatedAt:now,
+    model:localStorage.getItem(STORAGE.model) || "claude-sonnet-5-5",
+    webSearch:localStorage.getItem(STORAGE.webSearch) !== "off",
+    messages
   };
-  await kv.put(COVIBE_STATUS_KEY, JSON.stringify(status), {
-    expirationTtl: 300,
-  });
-
-  if (body.action === "covibe_wsl_poll") {
-    const ids = await readCovibeIndex(kv);
-    const remaining = [];
-    let claimed = null;
-    for (const id of ids) {
-      const job = await readCovibeJson(kv, covibeJobKey(id));
-      if (!job || ["done", "failed", "stopped", "cancelled"].includes(job.status)) {
-        continue;
-      }
-      if (job.status === "queued" && !claimed) {
-        job.status = "claimed";
-        job.claimedAt = now;
-        job.updatedAt = now;
-        await writeCovibeJob(kv, job);
-        claimed = job;
-        remaining.push(id);
-        continue;
-      }
-      if (["claimed", "running"].includes(job.status)) {
-        const claimedAt = Date.parse(job.claimedAt || job.updatedAt || "");
-        if (Number.isFinite(claimedAt) &&
-            Date.now() - claimedAt > COVIBE_CLAIM_STALE_MS) {
-          job.status = "failed";
-          job.error = "WSL側の処理が途中で止まったため、二重実行を避けて中止しました";
-          job.updatedAt = now;
-          await writeCovibeJob(kv, job);
-          continue;
-        }
-      }
-      remaining.push(id);
-    }
-    await writeCovibeIndex(kv, remaining);
-    return json({
-      ok: true,
-      job: claimed ? {
-        id: claimed.id,
-        prompt: claimed.prompt,
-        strategy: claimed.strategy,
-        mode: claimed.mode,
-        createdAt: claimed.createdAt,
-      } : null,
-    }, 200, cors);
-  }
-
-  if (body.action === "covibe_wsl_job") {
-    if (!validCovibeJobId(body.jobId)) {
-      return json({ error: "Invalid co-vibe job" }, 400, cors);
-    }
-    const job = await readCovibeJson(kv, covibeJobKey(body.jobId));
-    if (!job) return json({ error: "co-vibe job not found" }, 404, cors);
-    return json({ ok: true, job: publicCovibeJob(job) }, 200, cors);
-  }
-
-  if (body.action === "covibe_wsl_update") {
-    if (!validCovibeJobId(body.jobId)) {
-      return json({ error: "Invalid co-vibe job" }, 400, cors);
-    }
-    const job = await readCovibeJson(kv, covibeJobKey(body.jobId));
-    if (!job) return json({ error: "co-vibe job not found" }, 404, cors);
-    const allowedStatuses = ["running", "done", "failed", "stopped"];
-    if (!allowedStatuses.includes(body.status)) {
-      return json({ error: "Invalid co-vibe status" }, 400, cors);
-    }
-    if (["done", "failed", "stopped", "cancelled"].includes(job.status)) {
-      return json({ ok: true, job: publicCovibeJob(job) }, 200, cors);
-    }
-    job.status = body.status;
-    job.reply = String(body.reply || "").slice(0, 100000);
-    job.error = String(body.error || "").slice(0, 2000);
-    job.inputTokens = Math.max(0, Number(body.inputTokens || 0));
-    job.outputTokens = Math.max(0, Number(body.outputTokens || 0));
-    job.taskId = String(body.taskId || "").slice(0, 40);
-    job.localRequestId = String(body.localRequestId || "").slice(0, 80);
-    job.updatedAt = now;
-    await writeCovibeJob(kv, job);
-    if (["done", "failed", "stopped"].includes(job.status)) {
-      const ids = await readCovibeIndex(kv);
-      await writeCovibeIndex(kv, ids.filter((id) => id !== job.id));
-    }
-    return json({ ok: true, job: publicCovibeJob(job) }, 200, cors);
-  }
-
-  return json({ error: "Invalid co-vibe WSL action" }, 400, cors);
 }
 
-
-function normalizeDnsName(value) {
-  return String(value || "").trim().toLowerCase().replace(/\.$/, "");
+function normalizeConversation(c) {
+  if (!c || typeof c.id !== "string") return null;
+  const messages = normalizeMessages(c.messages);
+  return {
+    id:c.id,
+    title:typeof c.title === "string" && c.title ? c.title : titleFromMessages(messages),
+    titleCustom:Boolean(c.titleCustom),
+    createdAt:typeof c.createdAt === "string" ? c.createdAt : new Date().toISOString(),
+    updatedAt:typeof c.updatedAt === "string" ? c.updatedAt : new Date().toISOString(),
+    model:typeof c.model === "string" ? c.model : "claude-sonnet-5-5",
+    webSearch:c.webSearch !== false,
+    messages
+  };
 }
 
-function parseIpv4(ip) {
-  const parts = String(ip || "").split(".");
-  if (parts.length !== 4) return null;
-  const numbers = parts.map(part => {
-    if (!/^(0|[1-9]\d{0,2})$/.test(part)) return NaN;
-    return Number(part);
-  });
-  return numbers.every(n => Number.isInteger(n) && n >= 0 && n <= 255)
-    ? numbers
-    : null;
-}
-
-function expandIpv6(ip) {
-  let value = String(ip || "").trim().toLowerCase();
-  if (!value.includes(":")) return null;
-  if (value.includes(".")) {
-    const lastColon = value.lastIndexOf(":");
-    const v4 = parseIpv4(value.slice(lastColon + 1));
-    if (!v4) return null;
-    const hi = ((v4[0] << 8) | v4[1]).toString(16);
-    const lo = ((v4[2] << 8) | v4[3]).toString(16);
-    value = `${value.slice(0, lastColon)}:${hi}:${lo}`;
-  }
-  const halves = value.split("::");
-  if (halves.length > 2) return null;
-  const left = halves[0] ? halves[0].split(":") : [];
-  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
-  if (halves.length === 1 && left.length !== 8) return null;
-  if (left.length + right.length > 8) return null;
-  const missing = 8 - left.length - right.length;
-  const groups = [...left, ...Array(missing).fill("0"), ...right];
-  if (groups.length !== 8 ||
-      !groups.every(group => /^[0-9a-f]{1,4}$/.test(group))) {
-    return null;
-  }
-  return groups.map(group => parseInt(group, 16));
-}
-
-function reverseDnsName(ip) {
-  const v4 = parseIpv4(ip);
-  if (v4) return `${[...v4].reverse().join(".")}.in-addr.arpa`;
-  const v6 = expandIpv6(ip);
-  if (!v6) return "";
-  const nibbles = v6
-    .map(group => group.toString(16).padStart(4, "0"))
-    .join("")
-    .split("")
-    .reverse()
-    .join(".");
-  return `${nibbles}.ip6.arpa`;
-}
-
-function sameIp(left, right) {
-  const left4 = parseIpv4(left);
-  const right4 = parseIpv4(right);
-  if (left4 || right4) {
-    return Boolean(left4 && right4 &&
-      left4.every((value, index) => value === right4[index]));
-  }
-  const left6 = expandIpv6(left);
-  const right6 = expandIpv6(right);
-  return Boolean(left6 && right6 &&
-    left6.every((value, index) => value === right6[index]));
-}
-
-function ipToBigInt(ip) {
-  const v4 = parseIpv4(ip);
-  if (v4) {
-    return {
-      version: 4,
-      bits: 32,
-      value: v4.reduce((total, part) => (total << 8n) | BigInt(part), 0n),
-    };
-  }
-  const v6 = expandIpv6(ip);
-  if (v6) {
-    return {
-      version: 6,
-      bits: 128,
-      value: v6.reduce((total, part) => (total << 16n) | BigInt(part), 0n),
-    };
-  }
-  return null;
-}
-
-function ipMatches(ip, allowed) {
-  const [network, prefixText, ...extra] = String(allowed || "").split("/");
-  if (extra.length) return false;
-  if (prefixText === undefined) return sameIp(ip, network);
-
-  const address = ipToBigInt(ip);
-  const base = ipToBigInt(network);
-  if (!address || !base || address.version !== base.version) return false;
-  if (!/^(0|[1-9]\d*)$/.test(prefixText)) return false;
-  const prefix = Number(prefixText);
-  if (prefix > address.bits) return false;
-  const shift = BigInt(address.bits - prefix);
-  return (address.value >> shift) === (base.value >> shift);
-}
-
-async function queryDns(name, type) {
-  const url = new URL("https://cloudflare-dns.com/dns-query");
-  url.searchParams.set("name", name);
-  url.searchParams.set("type", type);
-  const response = await fetch(url, {
-    headers: { "Accept": "application/dns-json" },
-    signal: AbortSignal.timeout(3000),
-  });
-  if (!response.ok) throw new Error("DNS query failed");
-  const data = await response.json();
-  return Array.isArray(data.Answer) ? data.Answer : [];
-}
-
-async function isAllowedReverseDns(ip, env) {
-  const allowedIps = String(env.ALLOWED_IPS || "")
-    .split(",")
-    .map(value => value.trim())
-    .filter(Boolean);
-  if (allowedIps.some(allowedIp => ipMatches(ip, allowedIp))) return true;
-
-  const configured = String(env.ALLOWED_REVERSE_DNS_SUFFIX || "")
-    .trim()
-    .toLowerCase();
-  if (configured === "off") return true;
-  const suffix = configured || DEFAULT_ALLOWED_REVERSE_DNS_SUFFIX;
-  if (!suffix.startsWith(".") || suffix.length < 3) return false;
-
-  const cacheKey = `${ip}|${suffix}`;
-  const cached = REVERSE_DNS_CACHE.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) return cached.allowed;
-
-  let allowed = false;
+function loadDeletedConversations() {
   try {
-    const reverseName = reverseDnsName(ip);
-    if (reverseName) {
-      const ptrAnswers = await queryDns(reverseName, "PTR");
-      const hostnames = ptrAnswers
-        .filter(answer => answer && answer.type === 12)
-        .map(answer => normalizeDnsName(answer.data))
-        .filter(hostname =>
-          hostname.endsWith(suffix) &&
-          /^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(hostname)
-        );
-      const forwardType = parseIpv4(ip) ? "A" : "AAAA";
-      const forwardAnswerType = forwardType === "A" ? 1 : 28;
-      for (const hostname of hostnames) {
-        const forwardAnswers = await queryDns(hostname, forwardType);
-        if (forwardAnswers.some(answer =>
-          answer && answer.type === forwardAnswerType &&
-          sameIp(ip, String(answer.data || "").trim())
-        )) {
-          allowed = true;
-          break;
-        }
-      }
-    }
+    const value = JSON.parse(localStorage.getItem(STORAGE.deletedConversations) || "[]");
+    return Array.isArray(value)
+      ? value.filter(d => d && typeof d.id === "string" && typeof d.deletedAt === "string")
+      : [];
   } catch {
-    allowed = false;
+    return [];
   }
-
-  if (REVERSE_DNS_CACHE.size >= 1000) REVERSE_DNS_CACHE.clear();
-  REVERSE_DNS_CACHE.set(cacheKey, {
-    allowed,
-    expiresAt: Date.now() + (allowed ? 5 * 60 * 1000 : 30 * 1000),
-  });
-  return allowed;
 }
 
-function json(obj, status, headers) {
-  return new Response(JSON.stringify(obj), {
-    status,
-    headers: { ...headers, "content-type": "application/json" },
-  });
-}
-
-function positiveInt(value, fallback) {
-  const n = Number.parseInt(value, 10);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
-}
-
-function positiveNumber(value, fallback) {
-  const n = Number.parseFloat(value);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
-}
-
-function parseAllowedModels(value) {
-  if (typeof value !== "string" || !value.trim()) {
-    return DEFAULT_ALLOWED_MODELS;
-  }
-  const models = value
-    .split(",")
-    .map((model) => model.trim())
-    .filter(Boolean);
-  return models.length > 0 ? [...new Set(models)] : DEFAULT_ALLOWED_MODELS;
-}
-
-function emptyAuthState() {
-  return { failures: 0, firstFailureAt: 0, lockedUntil: 0 };
-}
-
-function parseAuthState(value) {
-  if (!value) return emptyAuthState();
+function saveDeletedConversations() {
+  deletedConversations = deletedConversations.slice(-500);
   try {
-    const parsed = JSON.parse(value);
-    return {
-      failures:
-        Number.isInteger(parsed.failures) && parsed.failures > 0
-          ? parsed.failures
-          : 0,
-      firstFailureAt:
-        Number.isFinite(parsed.firstFailureAt) && parsed.firstFailureAt > 0
-          ? parsed.firstFailureAt
-          : 0,
-      lockedUntil:
-        Number.isFinite(parsed.lockedUntil) && parsed.lockedUntil > 0
-          ? parsed.lockedUntil
-          : 0,
-    };
+    localStorage.setItem(STORAGE.deletedConversations, JSON.stringify(deletedConversations));
+  } catch {}
+}
+
+function loadConversations() {
+  try {
+    const value = JSON.parse(localStorage.getItem(STORAGE.conversations) || "null");
+    if (Array.isArray(value) && value.length) {
+      return value.map(normalizeConversation).filter(Boolean);
+    }
+  } catch {}
+
+  // 旧版の単一履歴を、最初の会話として引き継ぐ
+  let oldMessages = [];
+  try {
+    oldMessages = normalizeMessages(
+      JSON.parse(localStorage.getItem(STORAGE.history) || "[]")
+    );
+  } catch {}
+  return [newConversation(oldMessages)];
+}
+
+function loadActiveConversationId() {
+  const saved = localStorage.getItem(STORAGE.activeConversation);
+  return conversations.some(c => c.id === saved) ? saved : conversations[0].id;
+}
+
+function activeConversation() {
+  return conversations.find(c => c.id === activeConversationId) || conversations[0];
+}
+
+function saveConversations() {
+  try {
+    localStorage.setItem(STORAGE.conversations, JSON.stringify(conversations));
+    localStorage.setItem(STORAGE.activeConversation, activeConversationId);
+    localStorage.removeItem(STORAGE.history);
+    if (currentPassphrase && !applyingSync) scheduleSync();
+    return true;
   } catch {
-    return emptyAuthState();
+    if (!storageWarningShown) {
+      storageWarningShown = true;
+      alert("ブラウザの保存容量が不足しているため、会話を保存できませんでした。不要な会話を削除するか、MD保存してください。");
+    }
+    return false;
   }
 }
 
-async function sha256Hex(text) {
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(text)
+function saveHistory() {
+  const conversation = activeConversation();
+  // 1つの会話でブラウザ内に残す履歴は直近200件まで
+  history = history.slice(-200);
+  conversation.messages = history;
+  conversation.updatedAt = new Date().toISOString();
+  conversation.model = modelSelect.value;
+  conversation.webSearch = webSearchToggle.checked;
+  if (!conversation.titleCustom) {
+    conversation.title = titleFromMessages(history);
+  }
+  saveConversations();
+  renderConversationList();
+}
+
+function formatDateTime(value) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "" : date.toLocaleString("ja-JP", {
+    year:"numeric", month:"numeric", day:"numeric",
+    hour:"2-digit", minute:"2-digit"
+  });
+}
+
+function renderConversationList() {
+  conversationListEl.innerHTML = "";
+  const sorted = [...conversations].sort((a, b) =>
+    String(b.updatedAt).localeCompare(String(a.updatedAt))
   );
-  return [...new Uint8Array(digest)]
-    .map((byte) => byte.toString(16).padStart(2, "0"))
-    .join("");
+
+  for (const conversation of sorted) {
+    const item = document.createElement("div");
+    item.className = "conversation-item" +
+      (conversation.id === activeConversationId ? " active" : "");
+
+    const main = document.createElement("button");
+    main.type = "button";
+    main.className = "conversation-main";
+    const title = document.createElement("span");
+    title.className = "conversation-title";
+    title.textContent = conversation.title || "新しい会話";
+    const date = document.createElement("span");
+    date.className = "conversation-date";
+    date.textContent = `${formatDateTime(conversation.updatedAt)}・${conversation.messages.length}件`;
+    main.append(title, date);
+    main.addEventListener("click", () => switchConversation(conversation.id));
+
+    const actions = document.createElement("div");
+    actions.className = "conversation-actions";
+    const rename = document.createElement("button");
+    rename.type = "button";
+    rename.textContent = "名前変更";
+    rename.addEventListener("click", () => renameConversation(conversation.id));
+    const download = document.createElement("button");
+    download.type = "button";
+    download.textContent = "MD保存";
+    download.addEventListener("click", () => downloadConversation(conversation));
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.textContent = "削除";
+    remove.addEventListener("click", () => deleteConversation(conversation.id));
+    actions.append(rename, download, remove);
+
+    item.append(main, actions);
+    conversationListEl.appendChild(item);
+  }
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function openDrawer() {
+  renderConversationList();
+  drawerOverlay.hidden = false;
+  historyDrawer.hidden = false;
 }
 
-// 文字列を定数時間で比較する（SHA-256 に通して長さを揃えてから比較）
-async function safeEqual(a, b) {
-  const enc = new TextEncoder();
-  const [ha, hb] = await Promise.all([
-    crypto.subtle.digest("SHA-256", enc.encode(a)),
-    crypto.subtle.digest("SHA-256", enc.encode(b)),
-  ]);
-  const va = new Uint8Array(ha);
-  const vb = new Uint8Array(hb);
-  let diff = 0;
-  for (let i = 0; i < va.length; i++) diff |= va[i] ^ vb[i];
-  return diff === 0;
+function closeDrawer() {
+  drawerOverlay.hidden = true;
+  historyDrawer.hidden = true;
 }
+
+function applyConversationSettings() {
+  const conversation = activeConversation();
+  modelSelect.value = conversation.model || "claude-sonnet-5-5";
+  if (!modelSelect.value) modelSelect.value = "claude-sonnet-5-5";
+  webSearchToggle.checked = conversation.webSearch !== false;
+}
+
+function switchConversation(id) {
+  if (sending || id === activeConversationId) {
+    closeDrawer();
+    return;
+  }
+  activeConversationId = id;
+  history = activeConversation().messages;
+  applyConversationSettings();
+  saveConversations();
+  renderConversationList();
+  renderHistory();
+  closeDrawer();
+  promptEl.focus();
+}
+
+function createConversation() {
+  if (sending) return;
+  const current = activeConversation();
+  if (!current.messages.length) {
+    closeDrawer();
+    promptEl.focus();
+    return;
+  }
+  if (conversations.length >= 100) {
+    alert("保存できる会話は100件までです。不要な会話を削除してください。");
+    return;
+  }
+  const conversation = newConversation();
+  conversations.push(conversation);
+  activeConversationId = conversation.id;
+  history = conversation.messages;
+  applyConversationSettings();
+  saveConversations();
+  renderConversationList();
+  renderHistory();
+  closeDrawer();
+  promptEl.focus();
+}
+
+function renameConversation(id) {
+  const conversation = conversations.find(c => c.id === id);
+  if (!conversation) return;
+  const title = prompt("会話の名前", conversation.title);
+  if (title === null) return;
+  const trimmed = title.trim();
+  if (!trimmed) return;
+  conversation.title = trimmed.slice(0, 100);
+  conversation.titleCustom = true;
+  saveConversations();
+  renderConversationList();
+}
+
+function deleteConversation(id) {
+  if (sending) return;
+  const conversation = conversations.find(c => c.id === id);
+  if (!conversation) return;
+  if (!confirm(`「${conversation.title}」を削除しますか？同期先の端末からも消えます。`)) return;
+
+  deletedConversations = deletedConversations.filter(d => d.id !== id);
+  deletedConversations.push({ id, deletedAt:new Date().toISOString() });
+  saveDeletedConversations();
+  conversations = conversations.filter(c => c.id !== id);
+  if (!conversations.length) conversations = [newConversation()];
+  if (!conversations.some(c => c.id === activeConversationId)) {
+    activeConversationId = [...conversations]
+      .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))[0].id;
+  }
+  history = activeConversation().messages;
+  applyConversationSettings();
+  saveConversations();
+  renderConversationList();
+  renderHistory();
+}
+
+function markdownForConversation(conversation) {
+  const lines = [
+    `# ${conversation.title || "新しい会話"}`,
+    "",
+    `- 作成: ${formatDateTime(conversation.createdAt)}`,
+    `- 更新: ${formatDateTime(conversation.updatedAt)}`,
+    `- モデル: ${conversation.model || ""}`,
+    `- Web検索: ${conversation.webSearch === false ? "オフ" : "オン"}`,
+    ""
+  ];
+  for (const message of conversation.messages) {
+    lines.push(message.role === "user" ? "## あなた" : "## Claude", "");
+    if (message.createdAt) lines.push(`_${formatDateTime(message.createdAt)}_`, "");
+    lines.push(message.content, "");
+  }
+  return lines.join("\n").trimEnd() + "\n";
+}
+
+function safeFilename(text) {
+  return (text || "claude-chat")
+    .replace(/[\\/:*?"<>|]/g, "-")
+    .replace(/\s+/g, "-")
+    .slice(0, 60) || "claude-chat";
+}
+
+function downloadTextFile(filename, text) {
+  const blob = new Blob([text], { type:"text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function downloadConversation(conversation) {
+  if (!conversation.messages.length) {
+    alert("保存する会話がまだありません。");
+    return;
+  }
+  const date = new Date().toISOString().slice(0, 10);
+  downloadTextFile(
+    `${safeFilename(conversation.title)}-${date}.md`,
+    markdownForConversation(conversation)
+  );
+}
+
+function downloadAllConversations() {
+  const withMessages = [...conversations]
+    .filter(c => c.messages.length)
+    .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+  if (!withMessages.length) {
+    alert("保存する会話がまだありません。");
+    return;
+  }
+  const date = new Date().toISOString().slice(0, 10);
+  downloadTextFile(
+    `claude-chat-all-${date}.md`,
+    withMessages.map(markdownForConversation).join("\n---\n\n")
+  );
+}
+
+function normalizeMemo(memo) {
+  if (!memo || typeof memo.id !== "string") return null;
+  return {
+    id:memo.id,
+    title:typeof memo.title === "string" ? memo.title.slice(0, 200) : "",
+    body:typeof memo.body === "string" ? memo.body.slice(0, 100000) : "",
+    createdAt:typeof memo.createdAt === "string" ? memo.createdAt : new Date().toISOString(),
+    updatedAt:typeof memo.updatedAt === "string" ? memo.updatedAt : new Date().toISOString()
+  };
+}
+
+function loadMemos() {
+  try {
+    const value = JSON.parse(localStorage.getItem(STORAGE.memos) || "[]");
+    return Array.isArray(value) ? value.map(normalizeMemo).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadActiveMemoId() {
+  const saved = localStorage.getItem(STORAGE.activeMemo);
+  return memos.some(m => m.id === saved) ? saved : (memos[0]?.id || "");
+}
+
+function loadDeletedMemos() {
+  try {
+    const value = JSON.parse(localStorage.getItem(STORAGE.deletedMemos) || "[]");
+    return Array.isArray(value)
+      ? value.filter(d => d && typeof d.id === "string" && typeof d.deletedAt === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function activeMemo() {
+  return memos.find(m => m.id === activeMemoId) || null;
+}
+
+function saveMemos() {
+  try {
+    localStorage.setItem(STORAGE.memos, JSON.stringify(memos));
+    localStorage.setItem(STORAGE.activeMemo, activeMemoId);
+    localStorage.setItem(STORAGE.deletedMemos, JSON.stringify(deletedMemos.slice(-500)));
+  } catch {
+    $("memoStatus").textContent = "保存容量が不足しているため、メモを保存できませんでした。";
+    return false;
+  }
+  if (currentPassphrase && !applyingSync) scheduleSync();
+  return true;
+}
+
+function memoDisplayTitle(memo) {
+  return memo.title.trim() || "無題のメモ";
+}
+
+function renderMemoList() {
+  const list = $("memoList");
+  const query = $("memoSearch").value.trim().toLowerCase();
+  list.innerHTML = "";
+  const sorted = [...memos]
+    .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))
+    .filter(memo => !query ||
+      memo.title.toLowerCase().includes(query) ||
+      memo.body.toLowerCase().includes(query));
+
+  if (!sorted.length) {
+    const empty = document.createElement("div");
+    empty.className = "memo-empty";
+    empty.textContent = query ? "見つかりませんでした。" : "まだメモがありません。「＋ 新規」から作れます。";
+    list.appendChild(empty);
+    return;
+  }
+
+  for (const memo of sorted) {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "memo-item" + (memo.id === activeMemoId ? " active" : "");
+    const title = document.createElement("span");
+    title.className = "memo-item-title";
+    title.textContent = memoDisplayTitle(memo);
+    const preview = document.createElement("span");
+    preview.className = "memo-item-preview";
+    preview.textContent = memo.body.replace(/\s+/g, " ").trim() || "本文なし";
+    const date = document.createElement("span");
+    date.className = "memo-item-date";
+    date.textContent = formatDateTime(memo.updatedAt);
+    item.append(title, preview, date);
+    item.addEventListener("click", () => selectMemo(memo.id, true));
+    list.appendChild(item);
+  }
+}
+
+function renderMemoEditor() {
+  const memo = activeMemo();
+  $("memoTitle").value = memo?.title || "";
+  $("memoBody").value = memo?.body || "";
+  $("memoTitle").disabled = !memo;
+  $("memoBody").disabled = !memo;
+  $("memoDownloadBtn").disabled = !memo;
+  $("memoCopyBtn").disabled = !memo;
+  $("memoDeleteBtn").disabled = !memo;
+  $("memoStatus").textContent = memo
+    ? `自動保存されます。最終更新 ${formatDateTime(memo.updatedAt)}`
+    : "メモを作成してください。";
+  renderMemoList();
+}
+
+function openMemoView() {
+  closeDrawer();
+  $("memoView").hidden = false;
+  $("memoView").classList.remove("editing");
+  renderMemoEditor();
+}
+
+function closeMemoView() {
+  $("memoView").hidden = true;
+  $("memoView").classList.remove("editing");
+}
+
+function selectMemo(id, editOnMobile = false) {
+  activeMemoId = id;
+  saveMemos();
+  renderMemoEditor();
+  if (editOnMobile) $("memoView").classList.add("editing");
+}
+
+function createMemo() {
+  if (memos.length >= 200) {
+    alert("保存できるメモは200件までです。不要なメモを削除してください。");
+    return;
+  }
+  const now = new Date().toISOString();
+  const memo = { id:makeId(), title:"", body:"", createdAt:now, updatedAt:now };
+  memos.push(memo);
+  activeMemoId = memo.id;
+  saveMemos();
+  renderMemoEditor();
+  $("memoView").classList.add("editing");
+  $("memoTitle").focus();
+}
+
+function updateActiveMemo() {
+  const memo = activeMemo();
+  if (!memo) return;
+  memo.title = $("memoTitle").value.slice(0, 200);
+  memo.body = $("memoBody").value.slice(0, 100000);
+  memo.updatedAt = new Date().toISOString();
+  if (saveMemos()) {
+    $("memoStatus").textContent = `自動保存済み ${formatDateTime(memo.updatedAt)}`;
+  }
+  renderMemoList();
+}
+
+function deleteActiveMemo() {
+  const memo = activeMemo();
+  if (!memo) return;
+  if (!confirm(`「${memoDisplayTitle(memo)}」を削除しますか？同期先の端末からも消えます。`)) return;
+  deletedMemos = deletedMemos.filter(d => d.id !== memo.id);
+  deletedMemos.push({ id:memo.id, deletedAt:new Date().toISOString() });
+  memos = memos.filter(m => m.id !== memo.id);
+  activeMemoId = [...memos]
+    .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))[0]?.id || "";
+  saveMemos();
+  $("memoView").classList.remove("editing");
+  renderMemoEditor();
+}
+
+function downloadActiveMemo() {
+  const memo = activeMemo();
+  if (!memo) return;
+  const date = new Date().toISOString().slice(0, 10);
+  const text = `# ${memoDisplayTitle(memo)}\n\n${memo.body.trimEnd()}\n`;
+  downloadTextFile(`${safeFilename(memoDisplayTitle(memo))}-${date}.md`, text);
+}
+
+async function copyActiveMemo() {
+  const memo = activeMemo();
+  if (!memo) return;
+  await navigator.clipboard.writeText(
+    memo.title.trim() ? `${memo.title.trim()}\n\n${memo.body}` : memo.body
+  );
+  $("memoStatus").textContent = "コピーしました。";
+}
+
+function setSyncStatus(text) {
+  const el = $("syncStatus");
+  if (el) el.textContent = text;
+}
+
+function bytesToBase64(bytes) {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(text) {
+  const binary = atob(text);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+async function deriveSyncKey(passphrase, salt) {
+  const cacheKey = `${salt}:${passphrase}`;
+  if (syncKeyCache?.cacheKey === cacheKey) return syncKeyCache.key;
+  const material = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode(passphrase), "PBKDF2", false, ["deriveKey"]
+  );
+  const key = await crypto.subtle.deriveKey(
+    { name:"PBKDF2", salt:base64ToBytes(salt), iterations:210000, hash:"SHA-256" },
+    material,
+    { name:"AES-GCM", length:256 },
+    false,
+    ["encrypt", "decrypt"]
+  );
+  syncKeyCache = { cacheKey, key };
+  return key;
+}
+
+async function encryptSyncPayload(passphrase, salt) {
+  const payload = {
+    version:1,
+    exportedAt:new Date().toISOString(),
+    conversations,
+    deletedConversations,
+    memos,
+    deletedMemos
+  };
+  const key = await deriveSyncKey(passphrase, salt);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ciphertext = await crypto.subtle.encrypt(
+    { name:"AES-GCM", iv },
+    key,
+    new TextEncoder().encode(JSON.stringify(payload))
+  );
+  return {
+    version:1,
+    salt,
+    iv:bytesToBase64(iv),
+    ciphertext:bytesToBase64(new Uint8Array(ciphertext))
+  };
+}
+
+async function decryptSyncRecord(passphrase, record) {
+  const key = await deriveSyncKey(passphrase, record.salt);
+  const plaintext = await crypto.subtle.decrypt(
+    { name:"AES-GCM", iv:base64ToBytes(record.iv) },
+    key,
+    base64ToBytes(record.ciphertext)
+  );
+  return JSON.parse(new TextDecoder().decode(plaintext));
+}
+
+function mergeSyncPayload(remote) {
+  const remoteConversations = Array.isArray(remote?.conversations)
+    ? remote.conversations.map(normalizeConversation).filter(Boolean)
+    : [];
+  const remoteDeleted = Array.isArray(remote?.deletedConversations)
+    ? remote.deletedConversations.filter(d =>
+        d && typeof d.id === "string" && typeof d.deletedAt === "string")
+    : [];
+
+  const byId = new Map();
+  for (const conversation of [...remoteConversations, ...conversations]) {
+    const existing = byId.get(conversation.id);
+    if (!existing ||
+        String(conversation.updatedAt) > String(existing.updatedAt) ||
+        (conversation.updatedAt === existing.updatedAt &&
+         conversation.messages.length > existing.messages.length)) {
+      byId.set(conversation.id, conversation);
+    }
+  }
+
+  const deletedById = new Map();
+  for (const deleted of [...remoteDeleted, ...deletedConversations]) {
+    const existing = deletedById.get(deleted.id);
+    if (!existing || deleted.deletedAt > existing.deletedAt) {
+      deletedById.set(deleted.id, deleted);
+    }
+  }
+
+  const merged = [];
+  for (const conversation of byId.values()) {
+    const deleted = deletedById.get(conversation.id);
+    if (deleted && deleted.deletedAt >= conversation.updatedAt) continue;
+    if (deleted) deletedById.delete(conversation.id);
+    merged.push(conversation);
+  }
+
+  conversations = merged.length ? merged : [newConversation()];
+  deletedConversations = [...deletedById.values()].slice(-500);
+  if (!conversations.some(c => c.id === activeConversationId)) {
+    activeConversationId = [...conversations]
+      .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))[0].id;
+  }
+  history = activeConversation().messages;
+  saveDeletedConversations();
+
+  const remoteMemos = Array.isArray(remote?.memos)
+    ? remote.memos.map(normalizeMemo).filter(Boolean)
+    : [];
+  const remoteDeletedMemos = Array.isArray(remote?.deletedMemos)
+    ? remote.deletedMemos.filter(d =>
+        d && typeof d.id === "string" && typeof d.deletedAt === "string")
+    : [];
+  const memoById = new Map();
+  for (const memo of [...remoteMemos, ...memos]) {
+    const existing = memoById.get(memo.id);
+    if (!existing || String(memo.updatedAt) > String(existing.updatedAt)) {
+      memoById.set(memo.id, memo);
+    }
+  }
+  const deletedMemoById = new Map();
+  for (const deleted of [...remoteDeletedMemos, ...deletedMemos]) {
+    const existing = deletedMemoById.get(deleted.id);
+    if (!existing || deleted.deletedAt > existing.deletedAt) {
+      deletedMemoById.set(deleted.id, deleted);
+    }
+  }
+  const mergedMemos = [];
+  for (const memo of memoById.values()) {
+    const deleted = deletedMemoById.get(memo.id);
+    if (deleted && deleted.deletedAt >= memo.updatedAt) continue;
+    if (deleted) deletedMemoById.delete(memo.id);
+    mergedMemos.push(memo);
+  }
+  memos = mergedMemos;
+  deletedMemos = [...deletedMemoById.values()].slice(-500);
+  if (!memos.some(m => m.id === activeMemoId)) {
+    activeMemoId = [...memos]
+      .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))[0]?.id || "";
+  }
+  saveMemos();
+  if (!$("memoView").hidden) renderMemoEditor();
+}
+
+async function syncRequest(passphrase, body) {
+  const response = await fetch(WORKER_URL, {
+    method:"POST",
+    headers:{ "Content-Type":"application/json", "X-Passphrase":passphrase },
+    body:JSON.stringify(body)
+  });
+  let data = null;
+  try { data = await response.json(); } catch {}
+  if (!response.ok) {
+    if (data?.error === "Sync record corrupted") {
+      throw new Error("Cloudflare KVの同期データが壊れているため、上書きせずに止めています。");
+    }
+    if (data?.error === "Invalid messages") {
+      throw new Error("Workerが同期に未対応です。worker.jsの更新とDeployが必要です。");
+    }
+    throw new Error(formatWorkerError(data, response.status));
+  }
+  return data;
+}
+
+function scheduleSync() {
+  if (!currentPassphrase) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => syncNow(), 1200);
+}
+
+async function syncNow() {
+  const passphrase = currentPassphrase;
+  if (!passphrase) return;
+  if (syncing) {
+    syncQueued = true;
+    return;
+  }
+  syncing = true;
+  setSyncStatus("同期中…");
+  try {
+    const remote = await syncRequest(passphrase, { action:"sync_get" });
+    let salt;
+    if (remote.record) {
+      let payload;
+      try {
+        payload = await decryptSyncRecord(passphrase, remote.record);
+      } catch {
+        throw new Error("同期データを復号できませんでした。合言葉を変更した場合は、上書きせずに止めています。");
+      }
+      salt = remote.record.salt;
+      applyingSync = true;
+      try {
+        mergeSyncPayload(payload);
+        applyConversationSettings();
+        saveConversations();
+        renderConversationList();
+        if (!chatView.hidden) renderHistory();
+      } finally {
+        applyingSync = false;
+      }
+    } else {
+      salt = bytesToBase64(crypto.getRandomValues(new Uint8Array(16)));
+    }
+
+    const record = await encryptSyncPayload(passphrase, salt);
+    if (record.ciphertext.length > 1900000) {
+      throw new Error("会話データが大きすぎて同期できません。不要な会話を削除するか、MD保存してください。");
+    }
+    await syncRequest(passphrase, { action:"sync_put", record });
+    const time = new Date().toLocaleTimeString("ja-JP", {
+      hour:"2-digit", minute:"2-digit"
+    });
+    setSyncStatus(`同期済み ${time}（暗号化してCloudflare KVへ保存）`);
+  } catch (error) {
+    setSyncStatus(`同期エラー：${error?.message || error}`);
+  } finally {
+    syncing = false;
+    if (syncQueued) {
+      syncQueued = false;
+      scheduleSync();
+    }
+  }
+}
+
+function escapeHtml(text) {
+  return text.replace(/[&<>"']/g, c => ({
+    "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"
+  }[c]));
+}
+
+function renderInline(text) {
+  let html = escapeHtml(text);
+  html = html.replace(/`([^`]+)`/g, "<code>$1</code>");
+  html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  return html;
+}
+
+function renderMarkdown(text) {
+  const parts = text.split(/```(\w*)\n?([\s\S]*?)(?:```|$)/g);
+  let html = "";
+
+  for (let i = 0; i < parts.length; i += 3) {
+    const blocks = (parts[i] || "").split(/\n{2,}/);
+    for (const block of blocks) {
+      const trimmed = block.trim();
+      if (!trimmed) continue;
+
+      const heading = trimmed.match(/^(#{1,3})\s+(.+)$/);
+      if (heading && !trimmed.includes("\n")) {
+        const level = heading[1].length + 2;
+        html += `<h${level}>${renderInline(heading[2])}</h${level}>`;
+        continue;
+      }
+
+      const lines = trimmed.split("\n");
+      if (lines.every(line => /^\s*[-*]\s+/.test(line))) {
+        html += "<ul>" + lines.map(line =>
+          `<li>${renderInline(line.replace(/^\s*[-*]\s+/, ""))}</li>`
+        ).join("") + "</ul>";
+        continue;
+      }
+      if (lines.every(line => /^\s*\d+[.)]\s+/.test(line))) {
+        html += "<ol>" + lines.map(line =>
+          `<li>${renderInline(line.replace(/^\s*\d+[.)]\s+/, ""))}</li>`
+        ).join("") + "</ol>";
+        continue;
+      }
+
+      html += `<p>${lines.map(renderInline).join("<br>")}</p>`;
+    }
+
+    if (i + 2 < parts.length && parts[i + 2] !== undefined) {
+      html += `<pre><code>${escapeHtml(parts[i + 2].replace(/\n$/, ""))}</code></pre>`;
+    }
+  }
+  return html || "<p></p>";
+}
+
+function scrollToBottom() {
+  mainEl.scrollTop = mainEl.scrollHeight;
+}
+
+function addMessage(role, content, options = {}) {
+  document.querySelector(".empty")?.remove();
+
+  const row = document.createElement("div");
+  row.className = `row ${role}`;
+
+  const bubble = document.createElement("div");
+  bubble.className = "bubble" + (options.error ? " error" : "");
+  if (role === "assistant" && !options.error) {
+    bubble.innerHTML = renderMarkdown(content);
+  } else {
+    bubble.textContent = content;
+  }
+  row.appendChild(bubble);
+
+  if (role === "assistant" && content && !options.temporary) {
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.textContent = "コピー";
+    copy.addEventListener("click", async () => {
+      await navigator.clipboard.writeText(content);
+      copy.textContent = "コピーしました";
+      setTimeout(() => copy.textContent = "コピー", 1400);
+    });
+    meta.appendChild(copy);
+    row.appendChild(meta);
+  }
+
+  messagesEl.appendChild(row);
+  if (options.scroll !== false) scrollToBottom();
+  return row;
+}
+
+function renderHistory() {
+  messagesEl.innerHTML = "";
+  if (!history.length) {
+    messagesEl.innerHTML =
+      '<div class="empty"><strong>Claude Chat</strong>メッセージを送ってください。</div>';
+    return;
+  }
+  for (const message of history) {
+    addMessage(message.role, message.content, { scroll:false });
+  }
+  scrollToBottom();
+}
+
+let covibeRunning = false;
+let covibeApprovalId = "";
+let covibeJobId = "";
+let covibeCostConfirmed = false;
+
+function setMode(mode) {
+  const covibe = mode === "covibe";
+  $("covibeView").hidden = !covibe;
+  $("main").hidden = covibe;
+  $("chatFooter").hidden = covibe;
+  $("claudeModeBtn").classList.toggle("active", !covibe);
+  $("covibeModeBtn").classList.toggle("active", covibe);
+  if (covibe) {
+    refreshCovibeStatus();
+    $("covibePrompt").focus();
+  } else {
+    promptEl.focus();
+  }
+}
+
+async function covibeRequest(body) {
+  const response = await fetch(WORKER_URL, {
+    method:"POST",
+    headers:{ "Content-Type":"application/json", "X-Passphrase":currentPassphrase },
+    body:JSON.stringify(body)
+  });
+  let data = null;
+  try { data = await response.json(); } catch {}
+  if (!response.ok) throw new Error(formatWorkerError(data, response.status));
+  return data;
+}
+
+function renderCovibeStatus(data) {
+  const configured = data?.configured !== false;
+  const wsl = !configured ? "郵便受け未設定" : data?.wsl ? "接続済み" : "接続待ち";
+  const installed = data?.covibeInstalled ? "設置済み" : "未設置";
+  const model = data?.model || "未設定";
+  const permission = data?.permission || "読み取り専用";
+  $("covibeStatus").innerHTML =
+    `<div>● WSL：${escapeHtml(wsl)}</div>` +
+    `<div>● co-vibe：${escapeHtml(installed)}</div>` +
+    `<div>● モデル：${escapeHtml(model)}</div>` +
+    `<div>● 権限：${escapeHtml(permission)}</div>`;
+}
+
+async function refreshCovibeStatus() {
+  if (!currentPassphrase) return;
+  try {
+    renderCovibeStatus(await covibeRequest({ action:"covibe_status" }));
+  } catch (error) {
+    renderCovibeStatus({ configured:false });
+    addCovibeMessage("assistant", `接続状態を確認できませんでした：${error?.message || error}`, true);
+  }
+}
+
+function addCovibeMessage(role, text, error = false) {
+  const inner = $("covibeMessagesInner");
+  inner.querySelector(".empty")?.remove();
+  const row = document.createElement("div");
+  row.className = `row ${role}`;
+  const bubble = document.createElement("div");
+  bubble.className = `bubble${error ? " error" : ""}`;
+  if (role === "assistant" && !error) bubble.innerHTML = renderMarkdown(text);
+  else bubble.textContent = text;
+  row.appendChild(bubble);
+  inner.appendChild(row);
+  $("covibeMessages").scrollTop = $("covibeMessages").scrollHeight;
+  return row;
+}
+
+async function sendCovibeMessage() {
+  if (covibeRunning) return;
+  const text = $("covibePrompt").value.trim();
+  if (!text) return;
+  if (!covibeCostConfirmed &&
+      !confirm("co-vibeをcheap戦略で実行します。API料金がかかります。依頼と結果はCloudflare KVに最大24時間残ります。実行しますか？")) return;
+  covibeCostConfirmed = true;
+  addCovibeMessage("user", text);
+  $("covibePrompt").value = "";
+  const waiting = addCovibeMessage("assistant", "WSLへ依頼を置いています…");
+  covibeRunning = true;
+  $("covibeSendBtn").disabled = true;
+  $("covibeStopBtn").disabled = false;
+  try {
+    const created = await covibeRequest({ action:"covibe_run", prompt:text, mode:"read_only" });
+    covibeJobId = created?.job?.id || "";
+    if (!covibeJobId) throw new Error("依頼番号を受け取れませんでした");
+    const deadline = Date.now() + 11 * 60 * 1000;
+    let job = created.job;
+    while (!["done", "failed", "stopped", "cancelled"].includes(job.status)) {
+      if (Date.now() > deadline) {
+        throw new Error("結果待ちが時間切れになりました。WSLが起きているか確認してください");
+      }
+      waiting.querySelector(".bubble").textContent =
+        job.status === "queued" ? "WSLが依頼を取りに来るのを待っています…" :
+        job.cancelRequested ? "停止を依頼しています…" :
+        "co-vibe実行中…";
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      const data = await covibeRequest({ action:"covibe_job_status", jobId:covibeJobId });
+      job = data.job;
+    }
+    waiting.remove();
+    if (job.status === "done") {
+      const tokenText = job.inputTokens || job.outputTokens
+        ? `\n\n入力${Number(job.inputTokens).toLocaleString()}／出力${Number(job.outputTokens).toLocaleString()}トークン`
+        : "";
+      addCovibeMessage("assistant", (job.text || "co-vibeから結果が返りませんでした。") + tokenText, !job.text);
+    } else if (job.status === "cancelled" || job.status === "stopped") {
+      addCovibeMessage("assistant", "停止しました。");
+    } else {
+      addCovibeMessage("assistant", `エラー：${job.error || "co-vibeの実行に失敗しました"}`, true);
+    }
+  } catch (error) {
+    waiting.remove();
+    addCovibeMessage("assistant", `エラー：${error?.message || error}`, true);
+  } finally {
+    covibeRunning = false;
+    covibeJobId = "";
+    $("covibeSendBtn").disabled = false;
+    $("covibeStopBtn").disabled = true;
+    refreshCovibeStatus();
+  }
+}
+
+async function stopCovibe() {
+  try { await covibeRequest({ action:"covibe_stop", jobId:covibeJobId }); }
+  catch (error) { addCovibeMessage("assistant", `停止できませんでした：${error?.message || error}`, true); }
+}
+
+async function decideCovibeApproval(approved) {
+  try {
+    await covibeRequest({ action:"covibe_approve", approvalId:covibeApprovalId, approved });
+    $("covibeApproval").hidden = true;
+    covibeApprovalId = "";
+    addCovibeMessage("assistant", approved ? "許可しました。" : "拒否しました。");
+  } catch (error) {
+    addCovibeMessage("assistant", `承認を送れませんでした：${error?.message || error}`, true);
+  }
+}
+
+function showChat() {
+  $("checkingView").hidden = true;
+  $("forbiddenView").hidden = true;
+  loginView.hidden = true;
+  chatView.hidden = false;
+  renderHistory();
+  promptEl.focus();
+  syncNow();
+}
+
+function showLogin(message = "") {
+  currentPassphrase = "";
+  covibeCostConfirmed = false;
+  closeDrawer();
+  closeMemoView();
+  setMode("claude");
+  chatView.hidden = true;
+  $("checkingView").hidden = true;
+  $("forbiddenView").hidden = true;
+  loginView.hidden = false;
+  $("loginError").textContent = message;
+  $("passphrase").value = "";
+  $("passphrase").focus();
+}
+
+function messagesForWorker() {
+  // Worker側の上限60件に合わせる。先頭はuserメッセージにする。
+  let selected = history.slice(-60);
+  while (selected.length && selected[0].role !== "user") {
+    selected = selected.slice(1);
+  }
+  return selected.map(m => ({ role:m.role, content:m.content }));
+}
+
+function formatWorkerError(data, status) {
+  if (data?.error === "Locked") {
+    const seconds = Number(data.retryAfterSeconds) || 0;
+    const hours = Math.floor(seconds / 3600);
+    const minutes = Math.ceil((seconds % 3600) / 60);
+    const wait = hours > 0 ? `${hours}時間${minutes}分` : `${minutes}分`;
+    return `合言葉の入力を停止しています。あと約${wait}待ってください。`;
+  }
+  if (data?.error === "Unauthorized" &&
+      Number.isInteger(data.attemptsRemaining)) {
+    return `合言葉が違います。あと${data.attemptsRemaining}回間違えると停止します。`;
+  }
+  return data?.error?.message ||
+    (typeof data?.error === "string" ? data.error : "") ||
+    `HTTP ${status}`;
+}
+
+async function checkNetworkAccess() {
+  $("checkingView").hidden = false;
+  $("forbiddenView").hidden = true;
+  loginView.hidden = true;
+  chatView.hidden = true;
+  try {
+    const response = await fetch(WORKER_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "network_check" })
+    });
+    if (response.status === 403) {
+      const data = await response.json().catch(() => ({}));
+      $("checkingView").hidden = true;
+      $("forbiddenView").hidden = false;
+      $("forbiddenIp").textContent = data.ip
+        ? `Cloudflareが見た接続元IP：${data.ip}`
+        : "";
+      return;
+    }
+    // network_check未対応の旧Workerでも、接続元確認を通った後は401になる。
+    if (response.ok || response.status === 401) {
+      showLogin();
+      return;
+    }
+    throw new Error(`HTTP ${response.status}`);
+  } catch (error) {
+    $("checkingView").hidden = true;
+    $("forbiddenView").hidden = false;
+    $("forbiddenView").querySelector("h1").textContent = "接続確認に失敗";
+    $("forbiddenView").querySelector("p").textContent =
+      "接続元を確認できませんでした。ページを再読み込みしてください。";
+  }
+}
+
+async function verifyPassphrase(passphrase) {
+  const response = await fetch(WORKER_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Passphrase": passphrase
+    },
+    body: JSON.stringify({ action: "verify" })
+  });
+  let data = null;
+  try { data = await response.json(); } catch {}
+  if (!response.ok) {
+    throw new Error(formatWorkerError(data, response.status));
+  }
+  return data;
+}
+
+async function sendMessage() {
+  if (sending) return;
+
+  const text = promptEl.value.trim();
+  if (!text) return;
+
+  if (WORKER_URL.includes("YOUR-WORKER")) {
+    addMessage("assistant",
+      "index.html の WORKER_URL がまだ書き換えられていません。",
+      { error:true, temporary:true });
+    return;
+  }
+
+  const passphrase = currentPassphrase;
+  if (!passphrase) {
+    showLogin("合言葉を入力してください。");
+    return;
+  }
+
+  history.push({ role:"user", content:text, createdAt:new Date().toISOString() });
+  saveHistory();
+  addMessage("user", text);
+
+  promptEl.value = "";
+  resizePrompt();
+
+  const waitingRow = addMessage("assistant", "考え中…", { temporary:true });
+  sending = true;
+  sendBtn.disabled = true;
+
+  try {
+    const response = await fetch(WORKER_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Passphrase": passphrase
+      },
+      body: JSON.stringify({
+        model: modelSelect.value,
+        webSearch: webSearchToggle.checked,
+        messages: messagesForWorker()
+      })
+    });
+
+    let data = null;
+    try { data = await response.json(); } catch {}
+
+    if (response.status === 401 && data?.error === "Unauthorized") {
+      waitingRow.remove();
+      showLogin(formatWorkerError(data, response.status));
+      return;
+    }
+
+    if (!response.ok) {
+      throw new Error(formatWorkerError(data, response.status));
+    }
+
+    const contentBlocks = Array.isArray(data?.content) ? data.content : [];
+    let answer = contentBlocks
+      .filter(block => block && block.type === "text" && typeof block.text === "string")
+      .map(block => block.text)
+      .join("\n")
+      .trim();
+
+    if (!answer) {
+      const stopReason = data?.stop_reason || "不明";
+      const thinkingTokens = data?.usage?.output_tokens_details?.thinking_tokens;
+      const detail = thinkingTokens != null ? `（思考トークン: ${thinkingTokens}）` : "";
+      throw new Error(`Claudeからテキストの回答を受け取れませんでした。stop_reason: ${stopReason}${detail}`);
+    }
+
+    const citations = new Map();
+    for (const block of contentBlocks) {
+      if (Array.isArray(block?.citations)) {
+        for (const citation of block.citations) {
+          if (citation?.url) {
+            citations.set(citation.url, citation.title || citation.url);
+          }
+        }
+      }
+      if (block?.type === "web_search_tool_result" && Array.isArray(block.content)) {
+        for (const result of block.content) {
+          if (result?.url && result?.title) {
+            citations.set(result.url, result.title);
+          }
+        }
+      }
+    }
+    if (citations.size > 0) {
+      const sources = [...citations.entries()]
+        .map(([url, title]) => `- [${String(title).replace(/[\[\]]/g, "")}](${url})`)
+        .join("\n");
+      answer += `\n\n**参照元**\n${sources}`;
+    }
+    if (data?.web_search_unavailable) {
+      answer += "\n\n※Web検索が利用できなかったため、通常回答に切り替えました。";
+    }
+
+    history.push({ role:"assistant", content:answer, createdAt:new Date().toISOString() });
+    saveHistory();
+    renderHistory();
+  } catch (error) {
+    waitingRow.remove();
+    addMessage("assistant", `エラー：${error?.message || error}`,
+      { error:true, temporary:true });
+  } finally {
+    sending = false;
+    sendBtn.disabled = false;
+    if (!chatView.hidden) promptEl.focus();
+  }
+}
+
+function resizePrompt() {
+  promptEl.style.height = "auto";
+  promptEl.style.height = Math.min(promptEl.scrollHeight, 180) + "px";
+}
+
+$("loginForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const passphrase = $("passphrase").value;
+  if (!passphrase) return;
+
+  if (WORKER_URL.includes("YOUR-WORKER")) {
+    $("loginError").textContent =
+      "index.html の WORKER_URL がまだ書き換えられていません。";
+    return;
+  }
+
+  const submitButton = event.currentTarget.querySelector("button[type=submit]");
+  submitButton.disabled = true;
+  $("loginError").textContent = "確認中…";
+  try {
+    await verifyPassphrase(passphrase);
+    currentPassphrase = passphrase;
+    $("passphrase").value = "";
+    $("loginError").textContent = "";
+    showChat();
+  } catch (error) {
+    $("loginError").textContent = error?.message || String(error);
+    $("passphrase").select();
+  } finally {
+    submitButton.disabled = false;
+  }
+});
+
+$("historyBtn").addEventListener("click", openDrawer);
+$("memoBtn").addEventListener("click", openMemoView);
+$("claudeModeBtn").addEventListener("click", () => setMode("claude"));
+$("covibeModeBtn").addEventListener("click", () => setMode("covibe"));
+$("covibeSendBtn").addEventListener("click", sendCovibeMessage);
+$("covibeStopBtn").addEventListener("click", stopCovibe);
+$("covibeApproveBtn").addEventListener("click", () => decideCovibeApproval(true));
+$("covibeDenyBtn").addEventListener("click", () => decideCovibeApproval(false));
+$("covibePrompt").addEventListener("keydown", event => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    sendCovibeMessage();
+  }
+});
+$("closeMemoBtn").addEventListener("click", closeMemoView);
+$("memoBackBtn").addEventListener("click", () =>
+  $("memoView").classList.remove("editing"));
+$("newMemoBtn").addEventListener("click", createMemo);
+$("memoSearch").addEventListener("input", renderMemoList);
+$("memoTitle").addEventListener("input", updateActiveMemo);
+$("memoBody").addEventListener("input", updateActiveMemo);
+$("memoDownloadBtn").addEventListener("click", downloadActiveMemo);
+$("memoCopyBtn").addEventListener("click", copyActiveMemo);
+$("memoDeleteBtn").addEventListener("click", deleteActiveMemo);
+$("closeDrawerBtn").addEventListener("click", closeDrawer);
+drawerOverlay.addEventListener("click", closeDrawer);
+$("newBtn").addEventListener("click", createConversation);
+$("drawerNewBtn").addEventListener("click", createConversation);
+$("downloadBtn").addEventListener("click", () =>
+  downloadConversation(activeConversation()));
+$("downloadAllBtn").addEventListener("click", downloadAllConversations);
+
+$("logoutBtn").addEventListener("click", () => {
+  if (sending) return;
+  if (!confirm("ログアウトしますか？会話履歴はこのブラウザと同期先に残ります。")) return;
+  checkNetworkAccess();
+});
+
+sendBtn.addEventListener("click", sendMessage);
+promptEl.addEventListener("input", resizePrompt);
+promptEl.addEventListener("keydown", event => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    sendMessage();
+  }
+});
+
+modelSelect.value = localStorage.getItem(STORAGE.model) || "claude-sonnet-5-5";
+if (!modelSelect.value) modelSelect.value = "claude-sonnet-5-5";
+modelSelect.addEventListener("change", () => {
+  localStorage.setItem(STORAGE.model, modelSelect.value);
+  const conversation = activeConversation();
+  conversation.model = modelSelect.value;
+  conversation.updatedAt = new Date().toISOString();
+  saveConversations();
+});
+webSearchToggle.checked = localStorage.getItem(STORAGE.webSearch) !== "off";
+webSearchToggle.addEventListener("change", () => {
+  localStorage.setItem(STORAGE.webSearch, webSearchToggle.checked ? "on" : "off");
+  const conversation = activeConversation();
+  conversation.webSearch = webSearchToggle.checked;
+  conversation.updatedAt = new Date().toISOString();
+  saveConversations();
+});
+
+applyConversationSettings();
+saveConversations();
+saveMemos();
+renderConversationList();
+renderMemoEditor();
+resizePrompt();
+checkNetworkAccess();
+</script>
+</body>
+</html>
