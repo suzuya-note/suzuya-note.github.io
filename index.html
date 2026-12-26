@@ -188,6 +188,8 @@
   /* 2026-12-26追加: サイト側だけの表示名を変更するボタン。 */
   .covibe-session-rename{flex:0 0 auto;border:1px solid var(--border);border-radius:9px;background:var(--panel2);padding:4px 8px;color:inherit;font-size:12px}
   .covibe-session-rename:disabled{opacity:.55;cursor:default}
+  .covibe-session-delete{flex:0 0 auto;border:1px solid var(--border);border-radius:9px;background:var(--panel2);padding:4px 8px;color:#ff9b9b;font-size:12px}
+  .covibe-session-delete:disabled{opacity:.55;cursor:default}
   .covibe-session-title{display:block;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .covibe-session-meta{display:block;margin-top:3px;color:var(--muted);font-size:12px}
   .covibe-session-empty{color:var(--muted);font-size:13px;line-height:1.6}
@@ -1725,7 +1727,16 @@ function renderCovibeSessionList() {
     rename.disabled = covibeRunning;
     rename.addEventListener("click", () => renameCovibeSession(session.id));
 
-    row.append(button, rename);
+    // 2026-12-26追加: サイト側セッションを削除できるようにする。
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "covibe-session-delete";
+    remove.textContent = "削除";
+    remove.title = "サイト側のセッション履歴を削除";
+    remove.disabled = covibeRunning;
+    remove.addEventListener("click", () => deleteCovibeSession(session.id));
+
+    row.append(button, rename, remove);
     list.appendChild(row);
   }
 }
@@ -1743,6 +1754,39 @@ function renameCovibeSession(id) {
   session.updatedAt = new Date().toISOString();
   saveCovibeSessions();
   renderCovibeSessionList();
+}
+
+async function deleteCovibeSession(id) {
+  if (covibeRunning) return;
+  const session = covibeSessions.find(s => s.id === id);
+  if (!session) return;
+  if (!confirm(`「${session.title || "新しいセッション"}」を削除しますか？\nサイト側はすぐ消え、WSL側も郵便受け経由で消えます。`)) return;
+  // 2026-12-26追加: WSL側セッションの削除依頼を先に置く。
+  if (session.wslChatId) {
+    try {
+      await covibeRequest({
+        action:"covibe_delete_session",
+        chatId:session.wslChatId
+      });
+    } catch (error) {
+      alert(`WSL側の削除依頼を置けませんでした：${error?.message || error}`);
+      return;
+    }
+  }
+  deletedCovibeSessions = [
+    ...deletedCovibeSessions.filter(d => d.id !== id),
+    { id, deletedAt:new Date().toISOString() }
+  ].slice(-500);
+  covibeSessions = covibeSessions.filter(s => s.id !== id);
+  if (activeCovibeSessionId === id) {
+    const sorted = [...covibeSessions]
+      .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+    activeCovibeSessionId = sorted[0]?.id || "";
+    if (!activeCovibeSessionId) createCovibeSession();
+  }
+  saveCovibeSessions();
+  renderCovibeSessionList();
+  renderCovibeHistory();
 }
 
 function renderCovibeHistory() {
