@@ -293,7 +293,7 @@
 
 <section id="loginView" hidden>
   <form class="login-card" id="loginForm">
-    <h1>Claude Chat</h1>
+    <h1>co-vibe</h1>
     <p>合言葉を入力してください。合言葉は保存されません。サイトを開くたびに入力が必要です。</p>
     <label for="passphrase">合言葉</label>
     <input id="username" type="text" autocomplete="username" value="watanabe" hidden>
@@ -305,22 +305,23 @@
 
 <section id="chatView" hidden>
   <header>
-    <button class="header-btn" id="historyBtn" type="button">履歴</button>
+    <!-- 2026-12-26削除: サイトのClaudeチャット機能を消した。 -->
+    <button class="header-btn" id="historyBtn" type="button" hidden>履歴</button>
     <button class="header-btn" id="memoBtn" type="button">メモ</button>
-    <button class="header-btn mode-btn active" id="claudeModeBtn" type="button">Claude</button>
-    <button class="header-btn mode-btn" id="covibeModeBtn" type="button">co-vibe</button>
-    <div class="title">Claude Chat</div>
-    <select id="modelSelect" aria-label="AIモデル">
+    <button class="header-btn mode-btn" id="claudeModeBtn" type="button" hidden>Claude</button>
+    <button class="header-btn mode-btn active" id="covibeModeBtn" type="button" hidden>co-vibe</button>
+    <div class="title">co-vibe</div>
+    <select id="modelSelect" aria-label="AIモデル" hidden>
       <option value="claude-sonnet-5-5">Sonnet 5.5（標準）</option>
       <option value="claude-opus-5-5">Opus 5.5（高性能）</option>
       <option value="claude-haiku-5-5">Haiku 5.5（高速・低コスト）</option>
     </select>
-    <label class="web-search-toggle" title="Web検索を使う">
+    <label class="web-search-toggle" title="Web検索を使う" hidden>
       <input id="webSearchToggle" type="checkbox" checked>
       <span>Web検索</span>
     </label>
-    <button class="header-btn" id="newBtn" type="button">新しい会話</button>
-    <button class="header-btn" id="downloadBtn" type="button">MD保存</button>
+    <button class="header-btn" id="newBtn" type="button" hidden>新しい会話</button>
+    <button class="header-btn" id="downloadBtn" type="button" hidden>MD保存</button>
     <button class="header-btn" id="logoutBtn" type="button">ログアウト</button>
   </header>
 
@@ -391,7 +392,9 @@
       <button id="covibeNewSessionBtn" type="button">＋ 新しいセッション</button>
       <div id="covibeSessionNote">サイトから送ったセッションだけ表示します。</div>
       <div id="covibeSessionList" aria-label="co-vibeセッション一覧"></div>
+      <!-- 2026-12-26削除: 資料フォルダ表示はサイトには不要との指定。
       <div class="covibe-folders">資料フォルダ<br>外へ出さない<br>外へ出してよい<br>記憶・履歴<br>成果物</div>
+      -->
     </aside>
     <div id="covibeMain">
       <div id="covibeMessages"><div id="covibeMessagesInner">
@@ -400,10 +403,14 @@
       <div id="covibeApproval" hidden>
         <strong id="covibeApprovalTitle">許可・質問</strong>
         <p id="covibeApprovalText"></p>
-        <!-- 2026-12-26修正: サイトでは即時表示だけ行い、回答はmain画面で行う。
-        <button id="covibeApproveBtn" type="button">許可</button>
-        <button id="covibeDenyBtn" type="button">拒否</button>
-        -->
+        <!-- 2026-12-26修正: サイトからも許可・質問へ回答できるようにした。 -->
+        <div id="covibePendingActions"></div>
+        <div style="display:flex;gap:8px;margin-top:10px">
+          <input id="covibePendingAnswer" type="text"
+            placeholder="自由回答（質問の場合）"
+            style="flex:1;min-width:0;padding:10px;border-radius:10px">
+          <button id="covibePendingAnswerBtn" type="button">回答</button>
+        </div>
       </div>
       <footer>
         <div class="composer">
@@ -416,11 +423,11 @@
     </div>
   </section>
 
-  <main id="main">
+  <main id="main" hidden>
     <div id="messages"></div>
   </main>
 
-  <footer id="chatFooter">
+  <footer id="chatFooter" hidden>
     <div class="composer">
       <textarea id="prompt" rows="1" placeholder="Claudeにメッセージを送る"></textarea>
       <button id="sendBtn" type="button" title="送信" aria-label="送信">↑</button>
@@ -1541,13 +1548,16 @@ function renderHistory() {
 
 let covibeRunning = false;
 let covibeApprovalId = "";
+let covibePendingRenderedId = "";
 let covibeJobId = "";
 let covibeCostConfirmed = false;
 // 2026-12-26修正: 次回送信フラグではなく、サイト側セッション一覧で管理する。
 // let covibeNewSessionNext = false;
 
 function setMode(mode) {
-  const covibe = mode === "covibe";
+  // 2026-12-26修正: Claudeチャットを消し、常にco-vibe画面にする。
+  // const covibe = mode === "covibe";
+  const covibe = true;
   $("covibeView").hidden = !covibe;
   $("main").hidden = covibe;
   $("chatFooter").hidden = covibe;
@@ -1784,8 +1794,16 @@ function renderCovibePending(pending) {
   const box = $("covibeApproval");
   if (!pending) {
     box.hidden = true;
+    covibeApprovalId = "";
+    covibePendingRenderedId = "";
     return;
   }
+  if (pending.id && pending.id === covibePendingRenderedId) {
+    box.hidden = false;
+    return;
+  }
+  covibeApprovalId = pending.id || "";
+  covibePendingRenderedId = covibeApprovalId;
   const kind = pending.kind === "question" ? "質問" :
     pending.kind === "commit" ? "コミット確認" : "許可確認";
   $("covibeApprovalTitle").textContent = `${kind}が必要です`;
@@ -1801,9 +1819,46 @@ function renderCovibePending(pending) {
     parts.push(`選択肢:\n${pending.options.map(o => `- ${o}`).join("\n")}`);
   }
   if (pending.prompt) parts.push(pending.prompt);
-  parts.push("回答はmain画面で行ってください。");
+  // 2026-12-26修正: 回答はmain画面だけでなくサイトからも送れる。
+  // parts.push("回答はmain画面で行ってください。");
   $("covibeApprovalText").textContent = parts.join("\n\n");
+  const actions = $("covibePendingActions");
+  actions.replaceChildren();
+  const addButton = (label, answer) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.onclick = () => answerCovibePending(answer);
+    actions.append(button);
+  };
+  if (pending.kind === "permission" || pending.kind === "commit") {
+    addButton("今回だけ許可", "y");
+    addButton("拒否", "n");
+  }
+  for (const option of pending.options || []) {
+    addButton(option, option);
+  }
+  $("covibePendingAnswer").value = "";
   box.hidden = false;
+}
+
+async function answerCovibePending(answer) {
+  if (!covibeJobId || !covibeApprovalId) return;
+  const buttons = $("covibeApproval").querySelectorAll("button");
+  buttons.forEach(button => { button.disabled = true; });
+  try {
+    await covibeRequest({
+      action: "covibe_answer",
+      jobId: covibeJobId,
+      pendingId: covibeApprovalId,
+      answer: String(answer ?? "")
+    });
+    $("covibeApprovalText").textContent += "\n\n回答を送りました。";
+  } catch (error) {
+    buttons.forEach(button => { button.disabled = false; });
+    $("covibeApprovalText").textContent +=
+      `\n\n回答を送れませんでした：${error?.message || error}`;
+  }
 }
 
 async function sendCovibeMessage() {
@@ -1899,14 +1954,8 @@ async function stopCovibe() {
 }
 
 async function decideCovibeApproval(approved) {
-  try {
-    await covibeRequest({ action:"covibe_approve", approvalId:covibeApprovalId, approved });
-    $("covibeApproval").hidden = true;
-    covibeApprovalId = "";
-    addCovibeMessage("assistant", approved ? "許可しました。" : "拒否しました。");
-  } catch (error) {
-    addCovibeMessage("assistant", `承認を送れませんでした：${error?.message || error}`, true);
-  }
+  // 2026-12-26修正: 旧covibe_approveではなくcovibe_answerへ送る。
+  await answerCovibePending(approved ? "y" : "n");
 }
 
 function showChat() {
@@ -1914,8 +1963,10 @@ function showChat() {
   $("forbiddenView").hidden = true;
   loginView.hidden = true;
   chatView.hidden = false;
-  renderHistory();
-  promptEl.focus();
+  // 2026-12-26修正: ログイン後はco-vibe画面を直接開く。
+  // renderHistory();
+  // promptEl.focus();
+  setMode("covibe");
   syncNow();
 }
 
@@ -1927,7 +1978,9 @@ function showLogin(message = "") {
   // renderCovibeNewSession();
   closeDrawer();
   closeMemoView();
-  setMode("claude");
+  // 2026-12-26修正: Claudeチャット削除に伴いco-vibeへ戻す。
+  // setMode("claude");
+  setMode("covibe");
   chatView.hidden = true;
   $("checkingView").hidden = true;
   $("forbiddenView").hidden = true;
@@ -2169,6 +2222,8 @@ $("covibeStrategy").addEventListener("change", updateCovibeSettings);
 $("covibeForceGroq").addEventListener("change", updateCovibeSettings);
 $("covibeSendBtn").addEventListener("click", sendCovibeMessage);
 $("covibeStopBtn").addEventListener("click", stopCovibe);
+$("covibePendingAnswerBtn").addEventListener("click", () =>
+  answerCovibePending($("covibePendingAnswer").value));
 // 2026-12-26修正: 許可・質問は表示だけ行い、回答はmain画面で行う。
 // $("covibeApproveBtn").addEventListener("click", () => decideCovibeApproval(true));
 // $("covibeDenyBtn").addEventListener("click", () => decideCovibeApproval(false));
