@@ -170,6 +170,23 @@
   #covibeSide{background:var(--panel);border-right:1px solid var(--border);padding:18px;overflow-y:auto}
   #covibeSide h2{margin:0 0 16px;font-size:20px}
   .covibe-status{line-height:1.9;font-size:14px}
+  /* 2026-12-26追加: サイトから次のセッションへ切り替えるボタン。 */
+  #covibeNewSessionBtn{width:100%;min-height:42px;margin-top:16px;border:1px solid var(--border);border-radius:12px;background:var(--panel2);padding:8px 12px;font-weight:700}
+  #covibeNewSessionBtn.active{border-color:var(--accent);background:var(--user)}
+  #covibeNewSessionBtn:disabled{opacity:.45;cursor:default}
+  #covibeSessionNote{margin-top:8px;color:var(--muted);font-size:13px;line-height:1.6}
+  /* 2026-12-26追加: サイトから送ったセッションの一覧。 */
+  #covibeSessionList{display:flex;flex-direction:column;gap:8px;margin-top:14px;max-height:46vh;overflow-y:auto}
+  .covibe-session{display:flex;align-items:stretch;gap:6px;width:100%;border:1px solid var(--border);border-radius:12px;background:var(--panel);padding:6px;color:inherit}
+  .covibe-session.active{border-color:var(--accent);background:var(--user)}
+  .covibe-session-main{flex:1;min-width:0;text-align:left;border:0;background:transparent;padding:4px 6px;color:inherit}
+  .covibe-session-main:disabled{opacity:.55;cursor:default}
+  /* 2026-12-26追加: サイト側だけの表示名を変更するボタン。 */
+  .covibe-session-rename{flex:0 0 auto;border:1px solid var(--border);border-radius:9px;background:var(--panel2);padding:4px 8px;color:inherit;font-size:12px}
+  .covibe-session-rename:disabled{opacity:.55;cursor:default}
+  .covibe-session-title{display:block;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .covibe-session-meta{display:block;margin-top:3px;color:var(--muted);font-size:12px}
+  .covibe-session-empty{color:var(--muted);font-size:13px;line-height:1.6}
   .covibe-folders{border-top:1px solid var(--border);margin-top:18px;padding-top:14px;color:var(--muted);font-size:13px;line-height:1.8}
   #covibeMain{display:flex;flex-direction:column;min-height:0}
   #covibeMessages{flex:1;overflow-y:auto;padding:22px 14px}
@@ -349,6 +366,10 @@
         <div>● モデル：確認中</div>
         <div>● 権限：読み取り専用</div>
       </div>
+      <!-- 2026-12-26追加: 次の送信から新しいセッションを始める。 -->
+      <button id="covibeNewSessionBtn" type="button">＋ 新しいセッション</button>
+      <div id="covibeSessionNote">サイトから送ったセッションだけ表示します。</div>
+      <div id="covibeSessionList" aria-label="co-vibeセッション一覧"></div>
       <div class="covibe-folders">資料フォルダ<br>外へ出さない<br>外へ出してよい<br>記憶・履歴<br>成果物</div>
     </aside>
     <div id="covibeMain">
@@ -403,6 +424,10 @@ const STORAGE = {
   memos: "claudeChat.memos",
   activeMemo: "claudeChat.activeMemo",
   deletedMemos: "claudeChat.deletedMemos",
+  // 2026-12-26追加: サイトから送ったco-vibeセッションだけを保存する。
+  covibeSessions: "claudeChat.covibeSessions",
+  activeCovibeSession: "claudeChat.activeCovibeSession",
+  deletedCovibeSessions: "claudeChat.deletedCovibeSessions",
   model: "claudeChat.model",
   webSearch: "claudeChat.webSearch"
 };
@@ -433,6 +458,9 @@ let deletedConversations = loadDeletedConversations();
 let memos = loadMemos();
 let activeMemoId = loadActiveMemoId();
 let deletedMemos = loadDeletedMemos();
+let covibeSessions = loadCovibeSessions();
+let activeCovibeSessionId = loadActiveCovibeSessionId();
+let deletedCovibeSessions = loadDeletedCovibeSessions();
 let syncTimer = null;
 let syncing = false;
 let syncQueued = false;
@@ -830,6 +858,113 @@ function saveMemos() {
   return true;
 }
 
+
+// 2026-12-26追加: サイトから送った分だけをClaude履歴と同じ保存・暗号化同期へ入れる。
+function normalizeCovibeSession(session) {
+  if (!session || typeof session.id !== "string") return null;
+  const messages = normalizeMessages(session.messages).slice(-100).map(m => ({
+    ...m,
+    content:m.content.slice(0, 30000)
+  }));
+  return {
+    id:session.id,
+    title:typeof session.title === "string" && session.title
+      ? session.title.slice(0, 80) : titleFromMessages(messages),
+    // 2026-12-26追加: 手で付けた表示名を後の送信で上書きしない。
+    titleCustom:Boolean(session.titleCustom),
+    wslChatId:/^chat-[0-9a-z-]{4,60}$/.test(String(session.wslChatId || ""))
+      ? String(session.wslChatId) : "",
+    createdAt:typeof session.createdAt === "string"
+      ? session.createdAt : new Date().toISOString(),
+    updatedAt:typeof session.updatedAt === "string"
+      ? session.updatedAt : new Date().toISOString(),
+    messages
+  };
+}
+
+function loadCovibeSessions() {
+  try {
+    const value = JSON.parse(localStorage.getItem(STORAGE.covibeSessions) || "[]");
+    return Array.isArray(value)
+      ? value.map(normalizeCovibeSession).filter(Boolean).slice(-50) : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadActiveCovibeSessionId() {
+  const saved = localStorage.getItem(STORAGE.activeCovibeSession);
+  return covibeSessions.some(s => s.id === saved)
+    ? saved : (covibeSessions[0]?.id || "");
+}
+
+function loadDeletedCovibeSessions() {
+  try {
+    const value = JSON.parse(
+      localStorage.getItem(STORAGE.deletedCovibeSessions) || "[]");
+    return Array.isArray(value)
+      ? value.filter(d => d && typeof d.id === "string" &&
+          typeof d.deletedAt === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function activeCovibeSession() {
+  return covibeSessions.find(s => s.id === activeCovibeSessionId) || null;
+}
+
+function saveCovibeSessions() {
+  covibeSessions = covibeSessions.slice(-50);
+  try {
+    localStorage.setItem(STORAGE.covibeSessions, JSON.stringify(covibeSessions));
+    localStorage.setItem(STORAGE.activeCovibeSession, activeCovibeSessionId);
+    localStorage.setItem(STORAGE.deletedCovibeSessions,
+      JSON.stringify(deletedCovibeSessions.slice(-500)));
+  } catch {
+    return false;
+  }
+  if (currentPassphrase && !applyingSync) scheduleSync();
+  return true;
+}
+
+function createCovibeSession() {
+  const now = new Date().toISOString();
+  const session = {
+    id:makeId(),
+    title:"新しいセッション",
+    titleCustom:false,
+    wslChatId:"",
+    createdAt:now,
+    updatedAt:now,
+    messages:[]
+  };
+  covibeSessions.push(session);
+  activeCovibeSessionId = session.id;
+  saveCovibeSessions();
+  return session;
+}
+
+function ensureCovibeSession() {
+  return activeCovibeSession() || createCovibeSession();
+}
+
+function appendCovibeHistory(session, role, content) {
+  session.messages.push({
+    role,
+    content:String(content || "").slice(0, 30000),
+    createdAt:new Date().toISOString()
+  });
+  session.messages = session.messages.slice(-100);
+  // 2026-12-26修正: 手で付けた表示名は保持する。
+  // session.title = titleFromMessages(session.messages);
+  if (!session.titleCustom) {
+    session.title = titleFromMessages(session.messages);
+  }
+  session.updatedAt = new Date().toISOString();
+  saveCovibeSessions();
+}
+
 function memoDisplayTitle(memo) {
   return memo.title.trim() || "無題のメモ";
 }
@@ -1008,7 +1143,10 @@ async function encryptSyncPayload(passphrase, salt) {
     conversations,
     deletedConversations,
     memos,
-    deletedMemos
+    deletedMemos,
+    // 2026-12-26追加: サイト送信分のco-vibe履歴も暗号化同期へ含める。
+    covibeSessions,
+    deletedCovibeSessions
   };
   const key = await deriveSyncKey(passphrase, salt);
   const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -1114,8 +1252,46 @@ function mergeSyncPayload(remote) {
     activeMemoId = [...memos]
       .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))[0]?.id || "";
   }
+  const remoteCovibeSessions = Array.isArray(remote?.covibeSessions)
+    ? remote.covibeSessions.map(normalizeCovibeSession).filter(Boolean) : [];
+  const remoteDeletedCovibe = Array.isArray(remote?.deletedCovibeSessions)
+    ? remote.deletedCovibeSessions.filter(d =>
+        d && typeof d.id === "string" && typeof d.deletedAt === "string") : [];
+  const covibeById = new Map();
+  for (const session of [...remoteCovibeSessions, ...covibeSessions]) {
+    const existing = covibeById.get(session.id);
+    if (!existing || String(session.updatedAt) > String(existing.updatedAt) ||
+        (session.updatedAt === existing.updatedAt &&
+         session.messages.length > existing.messages.length)) {
+      covibeById.set(session.id, session);
+    }
+  }
+  const deletedCovibeById = new Map();
+  for (const deleted of [...remoteDeletedCovibe, ...deletedCovibeSessions]) {
+    const existing = deletedCovibeById.get(deleted.id);
+    if (!existing || deleted.deletedAt > existing.deletedAt) {
+      deletedCovibeById.set(deleted.id, deleted);
+    }
+  }
+  covibeSessions = [...covibeById.values()].filter(session => {
+    const deleted = deletedCovibeById.get(session.id);
+    if (deleted && deleted.deletedAt >= session.updatedAt) return false;
+    if (deleted) deletedCovibeById.delete(session.id);
+    return true;
+  }).slice(-50);
+  deletedCovibeSessions = [...deletedCovibeById.values()].slice(-500);
+  if (!covibeSessions.some(s => s.id === activeCovibeSessionId)) {
+    activeCovibeSessionId = [...covibeSessions]
+      .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))[0]?.id || "";
+  }
+  saveCovibeSessions();
+
   saveMemos();
   if (!$("memoView").hidden) renderMemoEditor();
+  if (!$("covibeView").hidden) {
+    renderCovibeSessionList();
+    renderCovibeHistory();
+  }
 }
 
 async function syncRequest(passphrase, body) {
@@ -1310,6 +1486,8 @@ let covibeRunning = false;
 let covibeApprovalId = "";
 let covibeJobId = "";
 let covibeCostConfirmed = false;
+// 2026-12-26修正: 次回送信フラグではなく、サイト側セッション一覧で管理する。
+// let covibeNewSessionNext = false;
 
 function setMode(mode) {
   const covibe = mode === "covibe";
@@ -1319,6 +1497,9 @@ function setMode(mode) {
   $("claudeModeBtn").classList.toggle("active", !covibe);
   $("covibeModeBtn").classList.toggle("active", covibe);
   if (covibe) {
+    ensureCovibeSession();
+    renderCovibeSessionList();
+    renderCovibeHistory();
     refreshCovibeStatus();
     $("covibePrompt").focus();
   } else {
@@ -1376,6 +1557,138 @@ function addCovibeMessage(role, text, error = false) {
   return row;
 }
 
+// 2026-12-26修正: 次回送信フラグ方式を、セッション一覧・履歴表示へ置き換える。
+/*
+function renderCovibeNewSession() {
+  const button = $("covibeNewSessionBtn");
+  button.classList.toggle("active", covibeNewSessionNext);
+  button.textContent = covibeNewSessionNext
+    ? "次の送信から新しいセッション"
+    : "＋ 新しいセッション";
+  button.disabled = covibeRunning;
+  $("covibeSessionNote").textContent = covibeNewSessionNext
+    ? "次に送る指示から新しいセッションになります。もう一度押すと取り消します。"
+    : "送信は同じセッションへ続きます。";
+}
+
+function toggleCovibeNewSession() {
+  if (covibeRunning) return;
+  covibeNewSessionNext = !covibeNewSessionNext;
+  renderCovibeNewSession();
+  $("covibePrompt").focus();
+}
+*/
+
+function renderCovibeSessionList() {
+  const list = $("covibeSessionList");
+  if (!list) return;
+  list.innerHTML = "";
+  $("covibeNewSessionBtn").disabled = covibeRunning;
+  const sorted = [...covibeSessions]
+    .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+  if (!sorted.length) {
+    const empty = document.createElement("div");
+    empty.className = "covibe-session-empty";
+    empty.textContent = "まだセッションがありません。";
+    list.appendChild(empty);
+    return;
+  }
+  for (const session of sorted) {
+    // 2026-12-26修正: 選択ボタンの中に名前変更ボタンを入れられないため分ける。
+    const row = document.createElement("div");
+    row.className = "covibe-session" +
+      (session.id === activeCovibeSessionId ? " active" : "");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "covibe-session-main";
+    button.disabled = covibeRunning;
+    const title = document.createElement("span");
+    title.className = "covibe-session-title";
+    title.textContent = session.title || "新しいセッション";
+    const meta = document.createElement("span");
+    meta.className = "covibe-session-meta";
+    const date = new Date(session.updatedAt);
+    meta.textContent = Number.isNaN(date.getTime())
+      ? `${session.messages.length}件`
+      : `${date.toLocaleString("ja-JP", {
+          month:"numeric", day:"numeric", hour:"2-digit", minute:"2-digit"
+        })}・${session.messages.length}件`;
+    button.append(title, meta);
+    button.addEventListener("click", () => selectCovibeSession(session.id));
+
+    const rename = document.createElement("button");
+    rename.type = "button";
+    rename.className = "covibe-session-rename";
+    rename.textContent = "名前";
+    rename.title = "表示名を変更";
+    rename.disabled = covibeRunning;
+    rename.addEventListener("click", () => renameCovibeSession(session.id));
+
+    row.append(button, rename);
+    list.appendChild(row);
+  }
+}
+
+function renameCovibeSession(id) {
+  if (covibeRunning) return;
+  const session = covibeSessions.find(s => s.id === id);
+  if (!session) return;
+  const next = prompt("セッションの表示名", session.title || "");
+  if (next === null) return;
+  const title = next.trim().slice(0, 80);
+  if (!title) return;
+  session.title = title;
+  session.titleCustom = true;
+  session.updatedAt = new Date().toISOString();
+  saveCovibeSessions();
+  renderCovibeSessionList();
+}
+
+function renderCovibeHistory() {
+  const session = ensureCovibeSession();
+  const inner = $("covibeMessagesInner");
+  inner.innerHTML = "";
+  if (!session.messages.length) {
+    inner.innerHTML =
+      '<div class="empty"><strong>co-vibe</strong>WSL内のco-vibeへ指示できます。<br>このセッションの履歴はサイト側に保存されます。</div>';
+    return;
+  }
+  for (const message of session.messages) {
+    addCovibeMessage(message.role, message.content);
+  }
+}
+
+function selectCovibeSession(id) {
+  if (covibeRunning || !covibeSessions.some(s => s.id === id)) return;
+  activeCovibeSessionId = id;
+  saveCovibeSessions();
+  renderCovibeSessionList();
+  renderCovibeHistory();
+  $("covibePrompt").focus();
+}
+
+function startCovibeSession() {
+  if (covibeRunning) return;
+  const current = activeCovibeSession();
+  if (current && !current.messages.length && !current.wslChatId) {
+    $("covibePrompt").focus();
+    return;
+  }
+  createCovibeSession();
+  renderCovibeSessionList();
+  renderCovibeHistory();
+  $("covibePrompt").focus();
+}
+
+function bindCovibeWslChat(session, chatId) {
+  if (!session || !/^chat-[0-9a-z-]{4,60}$/.test(String(chatId || ""))) return;
+  if (session.wslChatId === chatId) return;
+  session.wslChatId = chatId;
+  session.updatedAt = new Date().toISOString();
+  saveCovibeSessions();
+  renderCovibeSessionList();
+}
+
 async function sendCovibeMessage() {
   if (covibeRunning) return;
   const text = $("covibePrompt").value.trim();
@@ -1383,14 +1696,30 @@ async function sendCovibeMessage() {
   if (!covibeCostConfirmed &&
       !confirm("co-vibeをcheap戦略で実行します。API料金がかかります。依頼と結果はCloudflare KVに最大24時間残ります。実行しますか？")) return;
   covibeCostConfirmed = true;
+  const session = ensureCovibeSession();
+  const newSession = !session.wslChatId;
+  appendCovibeHistory(session, "user", text);
+  renderCovibeSessionList();
   addCovibeMessage("user", text);
   $("covibePrompt").value = "";
-  const waiting = addCovibeMessage("assistant", "WSLへ依頼を置いています…");
+  // 2026-12-26修正: 新しいセッション開始時に表示を作り直すためletにする。
+  // const waiting = addCovibeMessage("assistant", "WSLへ依頼を置いています…");
+  let waiting = addCovibeMessage("assistant", "WSLへ依頼を置いています…");
   covibeRunning = true;
+  renderCovibeSessionList();
   $("covibeSendBtn").disabled = true;
   $("covibeStopBtn").disabled = false;
   try {
-    const created = await covibeRequest({ action:"covibe_run", prompt:text, mode:"read_only" });
+    // 2026-12-26修正: 新しいセッション指定を依頼へ含める。
+    // const created = await covibeRequest({ action:"covibe_run", prompt:text, mode:"read_only" });
+    const created = await covibeRequest({
+      action:"covibe_run",
+      prompt:text,
+      mode:"read_only",
+      newSession,
+      chatId:newSession ? "" : session.wslChatId
+    });
+    bindCovibeWslChat(session, created?.job?.chatId);
     covibeJobId = created?.job?.id || "";
     if (!covibeJobId) throw new Error("依頼番号を受け取れませんでした");
     const deadline = Date.now() + 11 * 60 * 1000;
@@ -1406,24 +1735,35 @@ async function sendCovibeMessage() {
       await new Promise(resolve => setTimeout(resolve, 2000));
       const data = await covibeRequest({ action:"covibe_job_status", jobId:covibeJobId });
       job = data.job;
+      bindCovibeWslChat(session, job?.chatId);
     }
     waiting.remove();
+    bindCovibeWslChat(session, job?.chatId);
     if (job.status === "done") {
       const tokenText = job.inputTokens || job.outputTokens
         ? `\n\n入力${Number(job.inputTokens).toLocaleString()}／出力${Number(job.outputTokens).toLocaleString()}トークン`
         : "";
-      addCovibeMessage("assistant", (job.text || "co-vibeから結果が返りませんでした。") + tokenText, !job.text);
+      const replyText =
+        (job.text || "co-vibeから結果が返りませんでした。") + tokenText;
+      appendCovibeHistory(session, "assistant", replyText);
+      addCovibeMessage("assistant", replyText, !job.text);
     } else if (job.status === "cancelled" || job.status === "stopped") {
+      appendCovibeHistory(session, "assistant", "停止しました。");
       addCovibeMessage("assistant", "停止しました。");
     } else {
-      addCovibeMessage("assistant", `エラー：${job.error || "co-vibeの実行に失敗しました"}`, true);
+      const errorText = `エラー：${job.error || "co-vibeの実行に失敗しました"}`;
+      appendCovibeHistory(session, "assistant", errorText);
+      addCovibeMessage("assistant", errorText, true);
     }
   } catch (error) {
     waiting.remove();
-    addCovibeMessage("assistant", `エラー：${error?.message || error}`, true);
+    const errorText = `エラー：${error?.message || error}`;
+    appendCovibeHistory(session, "assistant", errorText);
+    addCovibeMessage("assistant", errorText, true);
   } finally {
     covibeRunning = false;
     covibeJobId = "";
+    renderCovibeSessionList();
     $("covibeSendBtn").disabled = false;
     $("covibeStopBtn").disabled = true;
     refreshCovibeStatus();
@@ -1459,6 +1799,9 @@ function showChat() {
 function showLogin(message = "") {
   currentPassphrase = "";
   covibeCostConfirmed = false;
+  // 2026-12-26修正: サイト側履歴はClaude履歴と同じくログアウト後も端末に残す。
+  // covibeNewSessionNext = false;
+  // renderCovibeNewSession();
   closeDrawer();
   closeMemoView();
   setMode("claude");
@@ -1698,6 +2041,7 @@ $("historyBtn").addEventListener("click", openDrawer);
 $("memoBtn").addEventListener("click", openMemoView);
 $("claudeModeBtn").addEventListener("click", () => setMode("claude"));
 $("covibeModeBtn").addEventListener("click", () => setMode("covibe"));
+$("covibeNewSessionBtn").addEventListener("click", startCovibeSession);
 $("covibeSendBtn").addEventListener("click", sendCovibeMessage);
 $("covibeStopBtn").addEventListener("click", stopCovibe);
 $("covibeApproveBtn").addEventListener("click", () => decideCovibeApproval(true));
